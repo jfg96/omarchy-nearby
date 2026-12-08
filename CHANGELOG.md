@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.16-dev
+## 1.2.16
 
 - Log the helper's routine discovery traces, such as timings, interfaces and
   the names of devices found, at debug level instead of as warnings. Failures
