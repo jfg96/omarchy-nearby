@@ -514,4 +514,38 @@ function manifestMinHelperVersion(text, pluginId) {
   }
 }
 
-if (typeof module !== "undefined") module.exports = { parseLine, upsertDevice, snapshotDevices, iconFor, formatBytes, failureText, incomingMessage, incomingSummary, notificationText, plainName, notificationDue, progressSamples, progressRate, formatDuration, progressDetail, imagePreviewMode, previewableImage, fileUrl, enqueueIncoming, holdText, MAX_HELD_TEXTS, removeIncoming, currentIncoming, hasIncoming, incomingNotificationCommand, panelNotificationCommand, receivedLink, receivedTopEntry, receivedShowTarget, outgoingCommand, viewAfterOutgoing, parseShellConfig, barEntry, hasStringBarEntry, promoteStringBarEntry, receiverEnabledIn, downloadDirIn, containsHome, folderName, helperVersionMatches, compareVersions, helperSatisfies, manifestVersion, manifestMinHelperVersion, MAX_DEVICES }
+// The helper's stderr lines that trace ordinary progress: discovery timings,
+// selected interfaces and peers found. They go to the shell log at debug
+// level. Everything else, including any line not listed here, is treated as
+// a problem and keeps warning level, so a new or unexpected message is never
+// quietened by mistake.
+const ROUTINE_HELPER_LINES = [
+  /^discovery (started|finished|cancelled|stopped): \+\d+ ms$/,
+  /^initial multicast sent: \+\d+ ms$/,
+  /^grace period finished: \+\d+ ms$/,
+  /^HTTP fallback (started: \+\d+ ms|skipped: .*)$/,
+  /^HTTP scan finished: \+\d+ ms$/,
+  /^HTTP peer found: /,
+  /^full subnet scan started: \+\d+ ms$/,
+  /^subnets selected: /,
+  /^cached candidates: /,
+  /^cached probe (started|failed): /,
+  /^cached peer confirmed: /,
+  /^CACHE (HIT|MISS): /,
+  /^peer (discovered via multicast|emitted to frontend): /,
+  /^peer registered: /,
+  /^interfaces selected:$/,
+  /^ {2}[^ ][^>]* \([^()]*\)$/,
+  /^announce: [^>]* -> sent$/,
+  /^removed \d+ stale Nearby partial files$/
+]
+
+function helperLogLevel(line) {
+  const text = String(line === undefined || line === null ? "" : line)
+  for (let i = 0; i < ROUTINE_HELPER_LINES.length; i++) {
+    if (ROUTINE_HELPER_LINES[i].test(text)) return "debug"
+  }
+  return "warn"
+}
+
+if (typeof module !== "undefined") module.exports = { parseLine, upsertDevice, snapshotDevices, iconFor, formatBytes, failureText, incomingMessage, incomingSummary, notificationText, plainName, notificationDue, progressSamples, progressRate, formatDuration, progressDetail, imagePreviewMode, previewableImage, fileUrl, enqueueIncoming, holdText, MAX_HELD_TEXTS, removeIncoming, currentIncoming, hasIncoming, incomingNotificationCommand, panelNotificationCommand, receivedLink, receivedTopEntry, receivedShowTarget, outgoingCommand, viewAfterOutgoing, parseShellConfig, barEntry, hasStringBarEntry, promoteStringBarEntry, receiverEnabledIn, downloadDirIn, containsHome, folderName, helperVersionMatches, compareVersions, helperSatisfies, manifestVersion, manifestMinHelperVersion, helperLogLevel, MAX_DEVICES }
