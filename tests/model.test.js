@@ -461,4 +461,55 @@ assert.equal(Model.notificationDue(1000, 6000), true)
   ]) assert.equal(link(refused), null, `must not be offered as a link: ${JSON.stringify(refused)}`)
 }
 
+// Helper stderr: routine discovery traces are debug, problems stay warnings.
+// The lines are the helper's and the vendored crate's own formats.
+{
+  for (const routine of [
+    "discovery started: +0 ms",
+    "discovery finished: +1290 ms",
+    "discovery cancelled: +963 ms",
+    "discovery stopped: +40 ms",
+    "initial multicast sent: +0 ms",
+    "grace period finished: +1003 ms",
+    "HTTP fallback skipped: recent multicast peer available",
+    "HTTP fallback started: +1001 ms",
+    "HTTP scan finished: +6133 ms",
+    "HTTP peer found: 192.0.2.5 alias=Phone +2400 ms",
+    "full subnet scan started: +1100 ms",
+    'subnets selected: ["192.0.2.0/24"]',
+    'cached candidates: ["https://192.0.2.5:53317"]',
+    "cached probe started: https://192.0.2.5:53317 +1002 ms",
+    "cached probe failed: https://192.0.2.5:53317 +1500 ms",
+    "cached peer confirmed: 192.0.2.5 alias=Phone +1100 ms",
+    "CACHE HIT: full subnet scan skipped",
+    "CACHE MISS: no cached peer confirmed",
+    "peer discovered via multicast: +300 ms (192.0.2.5)",
+    "peer emitted to frontend: +301 ms",
+    "peer registered: Phone",
+    "interfaces selected:",
+    "  wlp18s0 (192.0.2.19)",
+    "announce: wlp18s0 (192.0.2.19) -> sent",
+    "removed 2 stale Nearby partial files",
+  ]) assert.equal(Model.helperLogLevel(routine), "debug", `routine helper line: ${routine}`)
+
+  for (const problem of [
+    "initial multicast failed: +0 ms: Network is unreachable",
+    "multicast retries failed: Network is unreachable",
+    "announcement retries failed after initial success: Network is unreachable",
+    "announce: wlp18s0 (192.0.2.19) -> failed: Network is unreachable",
+    "  wlp18s0 (192.0.2.19) -> socket failed: Address in use",
+    "HTTP fallback failed: scan aborted",
+    "could not remove partial files: Permission denied",
+    "could not clean stale Nearby partial files: Permission denied",
+    "receiver could not start: port 53317 is already in use by another LocalSend receiver",
+    "TLS identity unavailable",
+    "nearby-helper-launcher: helper-release.env is incomplete",
+    "nearby-helper-launcher: downloaded helper has an unexpected size",
+    "thread 'main' panicked at src/main.rs:1:1",
+    "discovery started: +0 ms and something else",
+    "",
+  ]) assert.equal(Model.helperLogLevel(problem), "warn", `helper problem line: ${JSON.stringify(problem)}`)
+  assert.equal(Model.helperLogLevel(undefined), "warn")
+}
+
 console.log("Model tests passed")

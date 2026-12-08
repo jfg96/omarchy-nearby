@@ -784,6 +784,12 @@ Item {
     else if (event.event === "error") { if(event.code==="command_too_long")clearPendingOutgoing(); viewState="error"; errorText=Model.failureText(event.code, event.message, strings); statusText=errorText }
   }
 
+  // Helper stderr: routine traces at debug level, anything else as a warning.
+  function logHelperLine(source, line) {
+    if (Model.helperLogLevel(line) === "debug") console.debug(source, line)
+    else console.warn(source, line)
+  }
+
   Process {
     id: backend
     property bool launched: false
@@ -795,7 +801,7 @@ Item {
     environment: root.downloadDir !== "" ? ({ XDG_DOWNLOAD_DIR: root.downloadDir }) : ({})
     stdinEnabled: true
     stdout: SplitParser { onRead: function(line) { root.handleEvent(Model.parseLine(line)) } }
-    stderr: SplitParser { onRead: function(line) { console.warn("nearby backend", line) } }
+    stderr: SplitParser { onRead: function(line) { root.logHelperLine("nearby backend", line) } }
     onStarted: {
       backend.launched=true
       root.backendAcceptedThisRun=false
@@ -828,7 +834,7 @@ Item {
     command: [root.pluginDir + "/bin/nearby-repair-helper"]
     running: false
     stdout: SplitParser { onRead: function(line) { root.handleUpdaterEvent(Model.parseLine(line)) } }
-    stderr: SplitParser { onRead: function(line) { console.warn("nearby helper repair", line) } }
+    stderr: SplitParser { onRead: function(line) { root.logHelperLine("nearby helper repair", line) } }
     onStarted: helperUpdater.launched=true
     // Same missing-command signal the helper and the file chooser use: no exit
     // code ever arrives, so an absent repair command has to be caught here.

@@ -2297,4 +2297,26 @@ assert.match(source, /IpcHandler\s*\{[\s\S]*?function showResult\(sessionId: str
   assert.deepEqual(plain.notified, [], "text that is not exactly one link opens nothing")
 }
 
+// Helper stderr is logged by severity, never as a blanket warning: routine
+// discovery traces (peer aliases and addresses among them) go to debug.
+{
+  for (const label of ["nearby backend", "nearby helper repair"]) {
+    assert.ok(source.includes(`root.logHelperLine("${label}", line)`),
+      `${label} stderr must go through logHelperLine`)
+  }
+  assert.doesNotMatch(source, /stderr:[^\n]*console\.warn/, "no stderr reader may warn about every line")
+
+  const logged = []
+  const logHelperLine = new Function("Model", "console", `return ${extractFunction("logHelperLine")}`)(Model, {
+    debug: (...args) => logged.push(["debug", ...args]),
+    warn: (...args) => logged.push(["warn", ...args]),
+  })
+  logHelperLine("nearby backend", "peer registered: Phone")
+  logHelperLine("nearby backend", "HTTP fallback failed: scan aborted")
+  assert.deepEqual(logged, [
+    ["debug", "nearby backend", "peer registered: Phone"],
+    ["warn", "nearby backend", "HTTP fallback failed: scan aborted"],
+  ])
+}
+
 console.log("service state tests passed")
