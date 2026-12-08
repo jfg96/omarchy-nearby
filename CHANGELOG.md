@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.16-dev
+
+- Log the helper's routine discovery traces, such as timings, interfaces and
+  the names of devices found, at debug level instead of as warnings. Failures
+  and any message Nearby does not recognise are still logged as warnings.
+
 ## 1.2.15
 
 - Use Omarchy's active color for Nearby's vector bar icon while a request,
