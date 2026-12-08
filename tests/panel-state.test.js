@@ -62,8 +62,20 @@ assert.match(source, /Component\.onDestruction:\s*if \(engine && viewRegistered\
   "a view torn down while open must release its claim on discovery")
 assert.match(source, /viewState === "incoming_pin_settings"\) return incomingPinEnabled \? strings\.t\("hero.protectionEnabled"\) : strings\.t\("hero.protectionDisabled"\)/,
   "PIN settings must expose their state in the hero instead of repeating it in the body")
-assert.match(source, /id:nearbyActions/,
-  "secondary Nearby actions should share one compact row")
+assert.match(source, /PanelSectionHeader \{ visible:root\.receiverSettingsShown; text:strings\.t\("section\.receiveSettings"\)/,
+  "the receiver settings sit under a section of their own")
+// Rescan is a hero action beside the switch, reachable by pointer and keyboard.
+{
+  const rescan = source.match(/PanelActionButton \{[\s\S]*?\n\s*\}/)
+  assert.notEqual(rescan, null, "Rescan must be a hero action")
+  for (const part of [
+    'visible: root.receiverSettingsShown', 'tooltipText: strings.t("action.rescanTooltip")',
+    'hasCursor: root.cursorActive && root.selectedIndex === root.rescanIndex',
+    'root.noteHover(on, root.rescanIndex)', 'onClicked: root.forceFullDiscovery()',
+  ]) assert.ok(rescan[0].includes(part), `Rescan hero action must have ${part}`)
+}
+for (const match of source.matchAll(/Button \{[^\n]*text:strings\.t\("action\.done"\)[^\n]*/g))
+  assert.match(match[0], /iconText:"[^"]+"/, "Done carries an icon like the Copy beside it")
 assert.equal(source.includes('PanelSectionHeader { text: "NEARBY"'), false,
   "the device section must not repeat the panel title")
 assert.equal(source.includes('text:root.incomingPinEnabled?"PIN protection is enabled"'), false,
@@ -298,7 +310,11 @@ function panel(initial = {}) {
     enumerable: true,
     get: () => vm.runInNewContext(`(${bindingExpression("var", "receivedLink")})`, context),
   })
-  for (const name of ["useDownloadsIndex", "helperUpdateIndex", "helperCopyCommandIndex", "helperCopyLinkIndex"]) {
+  Object.defineProperty(context, "receiverSettingsShown", {
+    enumerable: true,
+    get: () => vm.runInNewContext(`(${bindingExpression("bool", "receiverSettingsShown")})`, context),
+  })
+  for (const name of ["rescanIndex", "saveToIndex", "useDownloadsIndex", "incomingPinIndex", "helperUpdateIndex", "helperCopyCommandIndex", "helperCopyLinkIndex"]) {
     const expression = intBindingExpression(name)
     Object.defineProperty(context, name, {
       enumerable: true,
@@ -342,27 +358,58 @@ function callNames(state) {
   const state = panel({viewState: "nearby", devices: [{alias: "A"}, {alias: "B"}], selectedIndex: 0})
   state.activateCursor()
   assert.deepEqual(state.engine.calls.at(-1), ["chooseDevice", 0])
-  state.selectedIndex = 2
-  state.activateCursor()
-  assert.equal(callNames(state).at(-1), "forceFullDiscovery",
-    "the entry past the last device is the rescan action")
   state.selectedIndex = -1
   state.activateCursor()
   assert.equal(callNames(state).at(-1), "toggleReceiver",
     "the cursor above the list is the receiver switch")
+  state.selectedIndex = -2
+  state.activateCursor()
+  assert.equal(callNames(state).at(-1), "forceFullDiscovery",
+    "the hero entry left of the switch is Rescan")
+  state.selectedIndex = 2
+  state.activateCursor()
+  assert.equal(state.downloadDirPicker.running, true,
+    "the first setting after the devices opens the folder chooser")
   state.selectedIndex = 3
   state.activateCursor()
   assert.equal(callNames(state).at(-1), "openIncomingPinSettings",
-    "the entry after rescan opens incoming PIN settings")
-  state.selectedIndex = 4
+    "the setting after the folder opens incoming PIN settings")
+  state.selectedIndex = 2
+  state.moveCursor(0, 1)
+  assert.equal(state.selectedIndex, 3, "the PIN row must be reachable from the keyboard")
+  state.moveCursor(0, 1)
+  assert.equal(state.selectedIndex, 3, "the PIN row is the last stop when no update is offered")
+}
+
+// The hero holds Rescan and the switch side by side: left and right move
+// between them, down leaves the hero for the first entry, and up comes back
+// to the switch.
+{
+  const state = panel({viewState: "nearby", devices: [{alias: "A"}], selectedIndex: -1})
+  state.moveCursor(-1, 0)
+  assert.equal(state.selectedIndex, -2, "left of the switch is Rescan")
+  state.moveCursor(-1, 0)
+  assert.equal(state.selectedIndex, -2, "Rescan is the first hero stop")
+  state.moveCursor(1, 0)
+  assert.equal(state.selectedIndex, -1)
+  state.moveCursor(1, 0)
+  assert.equal(state.selectedIndex, -1, "the switch is the last hero stop")
+  state.selectedIndex = -2
+  state.moveCursor(0, 1)
+  assert.equal(state.selectedIndex, 0, "down from Rescan starts the list, not at the switch")
+  state.moveCursor(0, -1)
+  assert.equal(state.selectedIndex, -1, "up from the list reaches the switch")
+  state.moveCursor(0, 1)
+  state.moveCursor(1, 0)
+  assert.equal(state.selectedIndex, 0, "left and right do nothing on a list row")
+}
+{
+  const state = panel({viewState: "nearby", devices: [], backendReady: false, selectedIndex: -1})
+  state.moveCursor(-1, 0)
+  assert.equal(state.selectedIndex, -1, "without a ready receiver Rescan is not drawn, so the cursor stays on the switch")
+  state.selectedIndex = -2
   state.activateCursor()
-  assert.equal(state.downloadDirPicker.running, true,
-    "the row under the actions opens the folder chooser")
-  state.selectedIndex = 3
-  state.moveCursor(0, 1)
-  assert.equal(state.selectedIndex, 4, "the folder row must be reachable from the keyboard")
-  state.moveCursor(0, 1)
-  assert.equal(state.selectedIndex, 4, "the folder row is the last stop when no update is offered")
+  assert.deepEqual(callNames(state), [], "a cursor left on a hidden Rescan must not act")
 }
 
 // The folder is chosen with Omarchy's chooser in directory mode, and only a
@@ -371,28 +418,36 @@ assert.match(source, /id: downloadDirPicker[\s\S]*?command: \["omarchy-file-sele
   "the folder must be chosen with omarchy-file-select in directory mode")
 assert.match(source, /id: downloadDirPicker[\s\S]*?if \(code === 0 && path !== "" && root\.engine\) root\.engine\.setDownloadDir\(path\)/,
   "a cancelled chooser must leave the folder as it is")
-assert.match(source, /text:strings\.t\("folder.saveTo", \[Model\.folderName\(root\.saveDirectory\)\]\)[^\n]*root\.devices\.length\+2[^\n]*root\.devices\.length\+2/,
+assert.match(source, /text:strings\.t\("folder\.saveToLabel"\)[^\n]*root\.selectedIndex===root\.saveToIndex[^\n]*root\.noteHover\(v,root\.saveToIndex\)[^\n]*onClicked:root\.chooseDownloadDir\(\)\n\s*Text \{[^\n]*text:Model\.folderName\(root\.saveDirectory\)/,
   "the folder row shows where the helper really saves and joins keyboard and hover navigation")
+assert.match(source, /text:strings\.t\("action\.pinLabel"\)[^\n]*root\.selectedIndex===root\.incomingPinIndex[^\n]*root\.noteHover\(v,root\.incomingPinIndex\)[^\n]*onClicked:root\.openIncomingPinSettings\(\)\n\s*Text \{[^\n]*root\.incomingPinEnabled \? strings\.t\("action\.pinStateOn"\) : strings\.t\("action\.pinStateOff"\)/,
+  "the PIN row states whether a PIN is required at its far end")
 {
   const state = panel({viewState: "nearby", backendReady: false, selectedIndex: 2})
   state.activateCursor()
   assert.equal(state.downloadDirPicker.running, false,
-    "the folder row is hidden with the action row, so its index must not act while the receiver is not ready")
+    "the folder row is hidden with the other settings, so its index must not act while the receiver is not ready")
 }
 
 // A chosen folder adds the way back to Downloads under the folder row, and
 // keeps it in the panel when that folder stops the receiver from starting,
 // which hides the folder row with the rest of the actions.
 {
-  const state = panel({viewState: "nearby", devices: [{alias: "A"}], backendReady: true, downloadDir: "/data/in", selectedIndex: 3})
-  assert.equal(state.useDownloadsIndex, 4)
+  const state = panel({viewState: "nearby", devices: [{alias: "A"}], backendReady: true, downloadDir: "/data/in", selectedIndex: 1})
+  assert.equal(state.saveToIndex, 1)
+  assert.equal(state.useDownloadsIndex, 2)
+  assert.equal(state.incomingPinIndex, 3, "the PIN row moves down to make room for Use Downloads")
   state.moveCursor(0, 1)
-  assert.equal(state.selectedIndex, 4, "Use Downloads follows the folder row")
-  state.moveCursor(0, 1)
-  assert.equal(state.selectedIndex, 4, "and is the last stop when no update is offered")
+  assert.equal(state.selectedIndex, 2, "Use Downloads follows the folder row")
   state.activateCursor()
   assert.equal(callNames(state).at(-1), "useDownloads")
   assert.equal(state.downloadDirPicker.running, false)
+  state.moveCursor(0, 1)
+  assert.equal(state.selectedIndex, 3, "the PIN row comes after Use Downloads")
+  state.moveCursor(0, 1)
+  assert.equal(state.selectedIndex, 3, "and is the last stop when no update is offered")
+  state.activateCursor()
+  assert.equal(callNames(state).at(-1), "openIncomingPinSettings")
 }
 {
   const state = panel({viewState: "nearby", devices: [], backendReady: false, downloadDir: "/run/media/someone/Stick/in", selectedIndex: -1})
@@ -413,14 +468,15 @@ assert.match(source, /text:strings\.t\("folder.saveTo", \[Model\.folderName\(roo
   assert.equal(blocked.useDownloadsIndex, -1, "an unusable helper owns the view, and the folder is not what stopped it")
   assert.equal(blocked.helperUpdateIndex, 0)
   const updating = panel({viewState: "nearby", devices: [{alias: "A"}], backendReady: true, helperUpdateOffered: true, downloadDir: "/data/in"})
-  assert.equal(updating.useDownloadsIndex, 4)
-  assert.equal(updating.helperUpdateIndex, 5, "the update row must not share an index with Use Downloads")
+  assert.equal(updating.useDownloadsIndex, 2)
+  assert.equal(updating.incomingPinIndex, 3)
+  assert.equal(updating.helperUpdateIndex, 4, "the update row must not share an index with the settings")
 }
 assert.match(source, /Button \{ visible:root\.useDownloadsIndex>=0;[^\n]*text:strings\.t\("folder.useDownloads"\)[^\n]*root\.selectedIndex===root\.useDownloadsIndex[^\n]*root\.noteHover\(v,root\.useDownloadsIndex\)[^\n]*onClicked:root\.useDownloads\(\)/,
   "Use Downloads is drawn where the keyboard index says it is")
 
-// An unusable helper hides the action row, so the update button takes the
-// index rescan would have had. Keyboard users have to be able to reach it:
+// An unusable helper hides the settings, so the update button takes the
+// index the folder row would have had. Keyboard users have to be able to reach it:
 // without it the only stop below the receiver switch is nothing at all.
 {
   const state = panel({
@@ -436,21 +492,24 @@ assert.match(source, /Button \{ visible:root\.useDownloadsIndex>=0;[^\n]*text:st
   assert.equal(state.selectedIndex, 0, "the update button is the last stop in the Nearby view")
 }
 
-// Usable but behind: the action row is still drawn, so the update button lands
-// after it rather than on top of rescan.
+// Usable but behind: the settings are still drawn, so the update button lands
+// after them rather than on top of one.
 {
   const state = panel({
-    viewState: "nearby", devices: [{alias: "A"}], backendReady: true, helperUpdateOffered: true, selectedIndex: 1,
+    viewState: "nearby", devices: [{alias: "A"}], backendReady: true, helperUpdateOffered: true, selectedIndex: -2,
   })
-  assert.equal(state.helperUpdateIndex, 4)
+  assert.equal(state.helperUpdateIndex, 3)
   state.activateCursor()
   assert.equal(callNames(state).at(-1), "forceFullDiscovery",
     "an offered update must not displace rescan while the helper still works")
-  state.selectedIndex = 4
+  state.selectedIndex = 2
+  state.activateCursor()
+  assert.equal(callNames(state).at(-1), "openIncomingPinSettings")
+  state.selectedIndex = 3
   state.activateCursor()
   assert.equal(callNames(state).at(-1), "startHelperUpdate")
   assert.equal(state.downloadDirPicker.running, false,
-    "the update button must not share an index with the folder row above it")
+    "the update button must not share an index with the settings above it")
 }
 
 // Leaving a button must put the highlight out, and moving between two must
@@ -500,7 +559,7 @@ assert.match(source, /Button \{ visible:root\.useDownloadsIndex>=0;[^\n]*text:st
   const state = panel({viewState: "nearby", devices: [{alias: "A"}], selectedIndex: 0})
   assert.equal(state.helperUpdateIndex, -1)
   state.moveCursor(0, 9)
-  assert.equal(state.selectedIndex, 3, "the cursor stops on the folder row, the last one without an update")
+  assert.equal(state.selectedIndex, 2, "the cursor stops on the PIN row, the last one without an update")
 }
 
 {
@@ -619,12 +678,12 @@ assert.match(source, /Button \{ visible:root\.receivedFile===""; text:strings\.t
   state.moveCursor(0, 1)
   assert.equal(state.selectedIndex, 1)
   state.moveCursor(0, 5)
-  assert.equal(state.selectedIndex, 4, "the cursor stops on the folder row under the action row")
+  assert.equal(state.selectedIndex, 3, "the cursor stops on the PIN row, the last setting")
   state.moveCursor(0, -9)
   assert.equal(state.selectedIndex, -1, "the cursor stops on the receiver switch above the list")
   state.selectedIndex = 2
   state.moveCursor(1, 0)
-  assert.equal(state.selectedIndex, 3, "left and right must navigate the compact Nearby action row")
+  assert.equal(state.selectedIndex, 2, "the settings are one per row, so left and right stay put")
   assert.equal(state.engine.calls.length, 0, "moving a cursor is local to one monitor")
 }
 
@@ -900,23 +959,28 @@ assert.match(source, /Button \{ visible:root\.receivedFile===""; text:strings\.t
     assert.notEqual(normalize(english[key]), normalize(finding), `the hero must not repeat "${finding}"`)
 }
 
-// The action row shares the folder row's left edge, so the icons line up in
-// one column instead of floating at the centres of the two halves.
-for (const label of ['text:strings.t("action.rescan")', 'text:(root.incomingPinEnabled?strings.t("action.pinOn")']) {
+// The settings share the device rows' left edge, so the icons line up in one
+// column.
+for (const label of ['text:strings.t("folder.saveToLabel")', 'text:strings.t("action.pinLabel")', 'text:strings.t("folder.useDownloads")']) {
   const line = source.split("\n").find(text => text.includes(label))
   assert.ok(line, `${label} must exist`)
-  assert.match(line, /Button \{ width:\(parent\.width-parent\.spacing\)\/2; leftAlign:true;/,
-    `${label} must be left-aligned like the folder row`)
+  assert.match(line, /width:parent\.width; leftAlign:true;/, `${label} must be left-aligned like the device rows`)
 }
 
 // Devices are the panel's purpose and the rows after them tune the receiver.
-// A rule and the dimmed colour Back uses keep them from reading as one list.
-assert.match(source, /PanelSeparator \{ visible:nearbyActions\.visible; width:parent\.width \}\s*Row \{\s*id:nearbyActions;/,
-  "a rule must separate the devices from the receiver actions")
-for (const label of ['text:strings.t("action.rescan")', 'text:(root.incomingPinEnabled?strings.t("action.pinOn")', 'text:strings.t("folder.saveTo"', 'text:strings.t("folder.useDownloads")']) {
+// A rule, a section and the dimmed colour Back uses keep them from reading as
+// one list; each setting's current value keeps the full foreground, as the
+// shell's network panel shows its values.
+assert.match(source, /PanelSeparator \{ visible:root\.receiverSettingsShown; width:parent\.width \}\s*PanelSectionHeader \{ visible:root\.receiverSettingsShown;/,
+  "a rule must separate the devices from the receiver settings")
+for (const label of ['text:strings.t("folder.saveToLabel")', 'text:strings.t("action.pinLabel")', 'text:strings.t("folder.useDownloads")']) {
   const line = source.split("\n").find(text => text.includes(label))
-  assert.ok(line, `${label} must exist`)
   assert.match(line, /foreground:root\.dim;/, `${label} must be dimmed below the devices`)
+}
+for (const value of ['text:Model.folderName(root.saveDirectory)', 'strings.t("action.pinStateOff")']) {
+  const line = source.split("\n").find(text => text.includes(value))
+  assert.ok(line, `${value} must exist`)
+  assert.match(line, /color:root\.foreground;/, `${value} must keep the full foreground`)
 }
 assert.match(source, /iconText:Model\.iconFor\(modelData\.deviceType\); text:modelData\.alias; foreground:root\.foreground;/,
   "devices keep the full foreground")
