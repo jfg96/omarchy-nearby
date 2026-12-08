@@ -38,7 +38,8 @@ Approve the transfer on the destination. Nearby displays progress and offers
 speed and the time left, averaged over the last few seconds; it does the same
 while receiving. Wait for completion before disconnecting.
 
-If the peer is missing, use **Rescan**. See
+If the peer is missing, use **Rescan**, the refresh icon beside the on/off
+switch. See
 [discovery troubleshooting](TROUBLESHOOTING.md#devices-do-not-appear).
 
 ## Receive
@@ -132,8 +133,8 @@ stop active discovery needed by another open popup.
 
 ## Folder for received files
 
-The **Save to** row under Nearby's device list names the folder the receiver
-is saving to. Choose it to pick another folder with Omarchy's file chooser.
+The **Save to** row under Nearby's device list, in the receiving settings,
+names the folder the receiver is saving to. Choose it to pick another folder with Omarchy's file chooser.
 Nearby restarts its receiver to apply the change, which takes about a second;
 if a transfer or approval request starts before the chooser returns, its result
 is discarded. Choose the folder again once the operation finishes.

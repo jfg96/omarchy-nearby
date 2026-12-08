@@ -86,21 +86,32 @@ Panel {
   readonly property string repositoryUrl: "https://github.com/jfg96/omarchy-nearby"
   readonly property string updateCommand: "omarchy plugin update oma.nearby"
 
+  // Rescan sits in the hero beside the receiver switch, as the network panel
+  // puts its own quick actions. The hero is the row above the list: the switch
+  // is -1 and Rescan, to its left, -2.
+  readonly property int rescanIndex: -2
+  // The receiver's settings follow the devices under a section of their own,
+  // one row each: the save folder, the way back to Downloads when another
+  // folder was chosen, then the PIN.
+  readonly property bool receiverSettingsShown: receiverEnabled && backendReady
+  readonly property int saveToIndex: receiverSettingsShown ? devices.length : -1
   // A chosen folder can be given up for the Downloads lookup. The row follows
   // the folder row; while the receiver is not ready it follows the devices,
   // because a folder that has become unavailable keeps the receiver from
-  // starting and hides the folder row with the rest of the actions.
+  // starting and hides the folder row with the rest of the settings.
   readonly property int useDownloadsIndex: !receiverEnabled || downloadDir === "" || (helperUpdateOffered && !backendReady)
     ? -1
-    : (backendReady ? devices.length + 3 : devices.length)
-  // The update row sits after the devices, the compact action row and the
-  // folder rows. If updating fails, its two recovery actions follow it in
-  // keyboard order.
+    : (backendReady ? devices.length + 1 : devices.length)
+  readonly property int incomingPinIndex: !receiverSettingsShown
+    ? -1
+    : (useDownloadsIndex >= 0 ? useDownloadsIndex + 1 : devices.length + 1)
+  // The update row sits after the devices and the settings. If updating
+  // fails, its two recovery actions follow it in keyboard order.
   readonly property int helperUpdateIndex: !helperUpdateOffered
     ? -1
-    : (useDownloadsIndex >= 0
-      ? useDownloadsIndex + 1
-      : (receiverEnabled && backendReady ? devices.length + 3 : devices.length))
+    : (incomingPinIndex >= 0
+      ? incomingPinIndex + 1
+      : (useDownloadsIndex >= 0 ? useDownloadsIndex + 1 : devices.length))
   readonly property int helperCopyCommandIndex: helperUpdateError === "" || helperUpdateIndex < 0
     ? -1 : helperUpdateIndex + 1
   readonly property int helperCopyLinkIndex: helperCopyCommandIndex < 0
@@ -232,18 +243,20 @@ Panel {
         ? helperCopyLinkIndex
         : (helperUpdateIndex>=0
           ? helperUpdateIndex
-          : (useDownloadsIndex>=0
-            ? useDownloadsIndex
-            : (receiverEnabled&&backendReady ? devices.length+2 : Math.max(-1,devices.length-1))))
+          : (incomingPinIndex>=0
+            ? incomingPinIndex
+            : (useDownloadsIndex>=0 ? useDownloadsIndex : Math.max(-1,devices.length-1))))
       if (dx !== 0 && helperCopyCommandIndex >= 0 && selectedIndex >= helperCopyCommandIndex) {
         selectedIndex = Math.max(helperCopyCommandIndex, Math.min(helperCopyLinkIndex, selectedIndex + dx))
         return
       }
-      if (dx !== 0 && selectedIndex >= devices.length) {
-        selectedIndex = Math.max(devices.length, Math.min(lastNearbyIndex, selectedIndex + dx))
+      // Left and right walk the hero: Rescan, then the switch.
+      if (dx !== 0 && selectedIndex < 0) {
+        selectedIndex = receiverSettingsShown ? Math.max(rescanIndex, Math.min(-1, selectedIndex + dx)) : -1
         return
       }
-      if (dy !== 0) selectedIndex = Math.max(-1, Math.min(lastNearbyIndex, selectedIndex + dy))
+      // The hero is one row, so leaving it down starts at the first entry.
+      if (dy !== 0) selectedIndex = Math.max(-1, Math.min(lastNearbyIndex, Math.max(-1, selectedIndex) + dy))
       return
     }
     // A received result has the folder or link row on top of its buttons:
@@ -271,17 +284,19 @@ Panel {
   }
   function activateCursor() {
     if (viewState === "nearby") {
-      // Checked before the action row: with the helper unusable that row is
-      // hidden, and the update button takes the index rescan would have had.
-      if (selectedIndex < 0) toggleReceiver()
+      // Rescan is drawn only while the receiver is ready, so a stale cursor
+      // left on it does nothing. The update row is checked before the
+      // settings: with the helper unusable they are hidden, and the update
+      // button takes the index the folder row would have had.
+      if (selectedIndex < -1) { if (receiverSettingsShown) forceFullDiscovery() }
+      else if (selectedIndex < 0) toggleReceiver()
       else if (helperUpdateIndex >= 0 && selectedIndex === helperUpdateIndex) retryHelper()
       else if (helperCopyCommandIndex >= 0 && selectedIndex === helperCopyCommandIndex) copyUpdateCommand()
       else if (helperCopyLinkIndex >= 0 && selectedIndex === helperCopyLinkIndex) copyRepositoryLink()
       else if (useDownloadsIndex >= 0 && selectedIndex === useDownloadsIndex) useDownloads()
       else if (selectedIndex < devices.length) chooseDevice(selectedIndex)
-      else if (receiverEnabled && backendReady && selectedIndex === devices.length) forceFullDiscovery()
-      else if (receiverEnabled && backendReady && selectedIndex === devices.length+1) openIncomingPinSettings()
-      else if (receiverEnabled && backendReady && selectedIndex === devices.length+2) chooseDownloadDir()
+      else if (saveToIndex >= 0 && selectedIndex === saveToIndex) chooseDownloadDir()
+      else if (incomingPinIndex >= 0 && selectedIndex === incomingPinIndex) openIncomingPinSettings()
     }
     else if (viewState === "target") selectedIndex === 0 ? selectFiles() : (selectedIndex === 1 ? selectFolder() : (selectedIndex === 2 ? sendClipboard() : goBack()))
     else if (viewState === "incoming") selectedIndex === 0 ? declineIncoming() : acceptIncoming()
@@ -461,19 +476,35 @@ Panel {
           detail: ""
           foreground: root.foreground; fontFamily: root.fontFamily
           iconComponent: root.viewState === "incoming" ? incomingHeroIcon : nearbyHeroIcon
-          trailingControl: root.viewState === "nearby" ? receiverToggle : null
+          trailingControl: root.viewState === "nearby" ? heroControls : null
         }
         Component { id: nearbyHeroIcon; NearbyIcon { iconSize: Style.font.display; color: root.incoming ? root.urgent : root.foreground } }
         Component { id: incomingHeroIcon; Text { textFormat:Text.PlainText; text: "󰁅"; color: root.incoming ? root.urgent : root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.display } }
         Component {
-          id: receiverToggle
-          ToggleSwitch {
-            checked: root.receiverEnabled
-            hasCursor: root.cursorActive && root.selectedIndex < 0
-            foreground: root.foreground
-            onHovered: function(on) { root.noteHover(on, -1) }
-            onToggled: root.toggleReceiver()
-            PanelToolTip { visible: parent.containsMouse; text: root.receiverEnabled ? strings.t("receiver.turnOff") : strings.t("receiver.turnOn"); fontFamily:root.fontFamily }
+          id: heroControls
+          Row {
+            spacing: Style.space(8)
+            PanelActionButton {
+              visible: root.receiverSettingsShown
+              anchors.verticalCenter: parent.verticalCenter
+              iconText: "󰑐"
+              tooltipText: strings.t("action.rescanTooltip")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.subtitle * 1.5
+              hasCursor: root.cursorActive && root.selectedIndex === root.rescanIndex
+              onHovered: function(on) { root.noteHover(on, root.rescanIndex) }
+              onClicked: root.forceFullDiscovery()
+            }
+            ToggleSwitch {
+              anchors.verticalCenter: parent.verticalCenter
+              checked: root.receiverEnabled
+              hasCursor: root.cursorActive && root.selectedIndex === -1
+              foreground: root.foreground
+              onHovered: function(on) { root.noteHover(on, -1) }
+              onToggled: root.toggleReceiver()
+              PanelToolTip { visible: parent.containsMouse; text: root.receiverEnabled ? strings.t("receiver.turnOff") : strings.t("receiver.turnOn"); fontFamily:root.fontFamily }
+            }
           }
         }
         PanelSeparator { width: parent.width }
@@ -489,16 +520,20 @@ Panel {
             Button { required property var modelData; required property int index; width:parent.width; leftAlign:true; bordered:false; iconText:Model.iconFor(modelData.deviceType); text:modelData.alias; foreground:root.foreground; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===index; onHovered:function(v){root.noteHover(v,index)}; onClicked:root.chooseDevice(index) }
           }
           // The devices are what the panel is for; what follows tunes the
-          // receiver. A rule and the dimmed colour Back already uses keep the
-          // two from reading as one list.
-          PanelSeparator { visible:nearbyActions.visible; width:parent.width }
-          Row {
-            id:nearbyActions; visible:root.receiverEnabled&&root.backendReady; width:parent.width; spacing:Style.space(8)
-            Button { width:(parent.width-parent.spacing)/2; leftAlign:true; bordered:false; iconText:"󰑐"; text:strings.t("action.rescan"); tooltipText:strings.t("action.rescanTooltip"); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.devices.length; onHovered:function(v){root.noteHover(v,root.devices.length)}; onClicked:root.forceFullDiscovery() }
-            Button { width:(parent.width-parent.spacing)/2; leftAlign:true; bordered:false; iconText:"󰌾"; text:(root.incomingPinEnabled?strings.t("action.pinOn"):strings.t("action.pinOff")); tooltipText:strings.t("action.pinTooltip"); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.devices.length+1; onHovered:function(v){root.noteHover(v,root.devices.length+1)}; onClicked:root.openIncomingPinSettings() }
+          // receiver, under its own section, one setting per row. As in the
+          // shell's network panel, the label is dimmed and the current value
+          // at the far end keeps the full foreground.
+          PanelSeparator { visible:root.receiverSettingsShown; width:parent.width }
+          PanelSectionHeader { visible:root.receiverSettingsShown; text:strings.t("section.receiveSettings"); foreground:root.foreground; fontFamily:root.fontFamily }
+          Button {
+            visible:root.receiverSettingsShown; width:parent.width; leftAlign:true; bordered:false; iconText:"󰉋"; text:strings.t("folder.saveToLabel"); tooltipText:strings.t("folder.saveToTooltip", [root.saveDirectory]); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.saveToIndex; onHovered:function(v){root.noteHover(v,root.saveToIndex)}; onClicked:root.chooseDownloadDir()
+            Text { anchors.right:parent.right; anchors.rightMargin:Style.spacing.controlPaddingX; anchors.verticalCenter:parent.verticalCenter; width:Math.min(implicitWidth, parent.width/2); horizontalAlignment:Text.AlignRight; elide:Text.ElideMiddle; textFormat:Text.PlainText; text:Model.folderName(root.saveDirectory); color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body }
           }
-          Button { visible:nearbyActions.visible; width:parent.width; leftAlign:true; bordered:false; iconText:"󰉋"; text:strings.t("folder.saveTo", [Model.folderName(root.saveDirectory)]); tooltipText:strings.t("folder.saveToTooltip", [root.saveDirectory]); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.devices.length+2; onHovered:function(v){root.noteHover(v,root.devices.length+2)}; onClicked:root.chooseDownloadDir() }
           Button { visible:root.useDownloadsIndex>=0; width:parent.width; leftAlign:true; bordered:false; iconText:"󰕌"; text:strings.t("folder.useDownloads"); tooltipText:strings.t("folder.useDownloadsTooltip", [root.downloadDir]); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.useDownloadsIndex; onHovered:function(v){root.noteHover(v,root.useDownloadsIndex)}; onClicked:root.useDownloads() }
+          Button {
+            visible:root.receiverSettingsShown; width:parent.width; leftAlign:true; bordered:false; iconText:"󰌾"; text:strings.t("action.pinLabel"); tooltipText:strings.t("action.pinTooltip"); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===root.incomingPinIndex; onHovered:function(v){root.noteHover(v,root.incomingPinIndex)}; onClicked:root.openIncomingPinSettings()
+            Text { anchors.right:parent.right; anchors.rightMargin:Style.spacing.controlPaddingX; anchors.verticalCenter:parent.verticalCenter; textFormat:Text.PlainText; text:root.incomingPinEnabled ? strings.t("action.pinStateOn") : strings.t("action.pinStateOff"); color:root.foreground; font.family:root.fontFamily; font.pixelSize:Style.font.body }
+          }
 
           // The checkout pins immutable helper bytes. The launcher resolves
           // them outside the plugin tree, and this action retries/prefetches
@@ -663,10 +698,10 @@ Panel {
           Button { visible:root.receivedShowable; width:parent.width; leftAlign:true; bordered:false; iconText:"󰉋"; text:Model.plainName(root.receivedShowPath.slice(root.receivedShowPath.lastIndexOf("/")+1)); tooltipText:strings.t("folder.showInFolder"); foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.showReceivedInFolder() }
           Row { visible:root.receivedFile!==""; width:parent.width; spacing:Style.space(8)
             Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.copy"); iconText:"󰆏"; tooltipText:root.receivedIsImage?strings.t("clipboard.copyPicture"):strings.t("clipboard.copyFile"); bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===1; onHovered:function(v){root.noteHover(v,1)}; onClicked:root.copyReceivedFile() }
-            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.done"); bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===2; onHovered:function(v){root.noteHover(v,2)}; onClicked:root.finishTerminal() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.done"); iconText:"󰄬"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===2; onHovered:function(v){root.noteHover(v,2)}; onClicked:root.finishTerminal() }
           }
           Text { visible:root.receivedFile!==""&&root.copyNote!==""; width:parent.width; textFormat:Text.PlainText; text:root.copyNote; color:root.dim; font.family:root.fontFamily; font.pixelSize:Style.font.body }
-          Button { visible:root.receivedFile===""; text:strings.t("action.done"); bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&(!root.receivedShowable||root.selectedIndex===1); onHovered:function(v){if(root.receivedShowable)root.noteHover(v,1)}; onClicked:root.finishTerminal() }
+          Button { visible:root.receivedFile===""; text:strings.t("action.done"); iconText:"󰄬"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&(!root.receivedShowable||root.selectedIndex===1); onHovered:function(v){if(root.receivedShowable)root.noteHover(v,1)}; onClicked:root.finishTerminal() }
         }
 
         Column {
@@ -678,7 +713,7 @@ Panel {
           Button { visible:root.receivedLink!==null; width:parent.width; leftAlign:true; bordered:false; iconText:"󰖟"; text:root.receivedLink ? strings.t("action.openLink", [root.receivedLink.host]) : ""; tooltipText:root.receivedLink ? root.receivedLink.url : ""; foreground:root.dim; fontFamily:root.fontFamily; hasCursor:root.cursorActive&&root.selectedIndex===0; onHovered:function(v){root.noteHover(v,0)}; onClicked:root.openReceivedLink() }
           Row { width:parent.width; spacing:Style.space(8)
             Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.copy"); iconText:"󰆏"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===(root.receivedLink!==null?1:0); onHovered:function(v){root.noteHover(v,root.receivedLink!==null?1:0)}; onClicked:{root.copyReceivedText()} }
-            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.done"); bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===(root.receivedLink!==null?2:1); onHovered:function(v){root.noteHover(v,root.receivedLink!==null?2:1)}; onClicked:root.finishText() }
+            Button { width:(parent.width-parent.spacing)/2; text:strings.t("action.done"); iconText:"󰄬"; bordered:true; foreground:root.foreground; hasCursor:root.cursorActive&&root.selectedIndex===(root.receivedLink!==null?2:1); onHovered:function(v){root.noteHover(v,root.receivedLink!==null?2:1)}; onClicked:root.finishText() }
           }
         }
       }

@@ -6,6 +6,12 @@
   the names of devices found, at debug level instead of as warnings. Failures
   and any message Nearby does not recognise are still logged as warnings.
 
+- Align the popup with Omarchy's own panels. **Rescan** moves to the header as
+  an icon beside the switch, as the network panel shows its quick actions. The
+  receive folder and the PIN follow the devices under a **Receiving** section,
+  one row each, with the current value at the far end. **Done** shows an icon
+  like the **Copy** beside it.
+
 ## 1.2.15
 
 - Use Omarchy's active color for Nearby's vector bar icon while a request,
