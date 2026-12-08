@@ -1361,3 +1361,24 @@ On Omarchy, with the installed plugin checked out at `ea1d3aa`, a text sent
 from a phone and then a file offered before the text was copied returned to
 the text after the offer: **Pass**. The active bar icon tint, a newer text
 displacing an uncopied one and scenario 36 remain **Not run**.
+
+## Release check — v1.2.16, 2026-12-08
+
+Plugin `1.2.16` carries #72 and #73 and keeps helper 1.2.9: `backend/` is
+identical to the helper source commit `088d5a9`, and `helper-release.env` is
+unchanged. The Cargo package, `minHelperVersion` and selected helper remain
+1.2.9.
+
+The complete supported suite passed on the release tree: four Node suites
+(50/50 catalogues, 178 keys), six Bash suites, `cargo fmt --check`,
+`cargo check`, `cargo clippy -D warnings`, 105 helper tests and the vendored
+`localsend-rs` HTTPS suite (152 passed, one upstream test ignored), plus
+`qmllint`, the plugin validator and `git diff --check`. CI passed on the merge
+of #73 (`9967310`).
+
+On Omarchy 4.6.0, with the popup changes of #73 loaded into the installed
+plugin and the shell restarted, the popup loaded with no QML errors and the
+receiver-on layout was checked by eye: Rescan beside the switch, the receive
+folder and PIN rows under their own section, and Done with its icon: **Pass**.
+Helper diagnostics at debug level in the journal, the popup on Omarchy 4.5,
+right-to-left layout and scenario 36 remain **Not run**.
