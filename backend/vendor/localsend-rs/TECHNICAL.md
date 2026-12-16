@@ -847,7 +847,7 @@ sequenceDiagram
 
 ## Contributing
 
-See [AGENTS.md](AGENTS.md) for development guidelines and [CHANGELOG.md](CHANGELOG.md) for version history.
+For this vendored copy see the [Nearby maintenance record](../../../VENDORED_LOCALSEND_RS.md) and [contribution guide](../../../CONTRIBUTING.md).
 
 ---
 

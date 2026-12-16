@@ -7,7 +7,7 @@ use std::time::Duration;
 
 /// M1 regression test: the `is_message` branch of `handle_prepare_upload`
 /// (triggered when every offered file carries a non-empty `preview` and is
-/// under 1 MiB -- the text-message path) used to save the message to disk
+/// at most 1 MiB -- the text-message path) used to save the message to disk
 /// and return 204 without ever touching `state.events_tx`. That meant a
 /// received text message was silently written to the save dir and never
 /// surfaced to the CLI event loop or the TUI Inbox, since both are driven
@@ -37,7 +37,7 @@ async fn message_path_emits_text_received_without_saving_and_session_done() {
 
     // Build a message-shaped file offer the same way the CLI/TUI senders do:
     // a small file whose `preview` carries the text itself.
-    let message_text = "hello world";
+    let message_text = "x".repeat(1024 * 1024);
     let file_id = localsend_rs::FileId::new();
     let file_name = format!("{}.txt", file_id);
     let metadata = FileMetadata {

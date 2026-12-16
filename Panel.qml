@@ -206,11 +206,11 @@ Panel {
 
   // The chooser and the clipboard belong to the monitor the user acted on, so
   // they stay with the view and hand their result to the engine.
-  function selectFiles() { if (!selectedDevice || picker.running) return; picker.launched=false; picker.running = true }
-  function selectFolder() { if (!selectedDevice || folderPicker.running) return; folderPicker.launched=false; folderPicker.running = true }
+  function selectFiles() { if (!selectedDevice || picker.running) return; picker.destination=selectedDevice; picker.launched=false; picker.running = true }
+  function selectFolder() { if (!selectedDevice || folderPicker.running) return; folderPicker.destination=selectedDevice; folderPicker.launched=false; folderPicker.running = true }
   function chooseDownloadDir() { if (downloadDirPicker.running) return; downloadDirPicker.launched=false; downloadDirPicker.running = true }
   function useDownloads() { if (engine) engine.useDownloads() }
-  function sendClipboard() { if (!selectedDevice || clipboard.running || clipboardImage.running) return; clipboardImage.launched=false; clipboardImage.running = true }
+  function sendClipboard() { if (!selectedDevice || clipboard.running || clipboardImage.running) return; clipboardImage.destination=selectedDevice; clipboardImage.launched=false; clipboardImage.running = true }
   function copyReceivedText() { clipboardWriter.launched=false; clipboardWriter.running=true }
   function copyReceivedFile() { if (receivedFile === "" || fileCopier.running) return; copyNote=strings.t("clipboard.copying"); fileCopier.path=receivedFile; fileCopier.launched=false; fileCopier.running=true }
   onReceivedFileChanged: copyNote=""
@@ -355,34 +355,38 @@ Panel {
   // on our behalf, so the 127 a shell would report cannot reach us.
   Process {
     id: picker
+    property var destination: null
     property bool launched: false
     command: ["omarchy-file-select","--title",strings.t("chooser.sendFiles"),"--multiple"]
     running: false
     stdout: StdioCollector { id: pickerOutput; waitForEnd: true }
     onStarted: picker.launched=true
-    onRunningChanged: if (!running && !picker.launched) root.failWith(strings.t("chooser.notStarted"))
+    onRunningChanged: if (!running && !picker.launched && root.selectedDevice === picker.destination && root.viewState === "target") root.failWith(strings.t("chooser.notStarted"))
     onExited: function(code) {
+      if (!picker.destination || root.selectedDevice !== picker.destination || root.viewState !== "target") return
       // The chooser separates a decision from a fault: 1 is nobody picking
       // anything, and anything above it is a chooser that never opened.
       if (code > 1) { root.failWith(strings.t("chooser.notOpened")); return }
       if (code !== 0 || !root.selectedDevice) return
       var paths=String(pickerOutput.text || "").split("\n").filter(function(v){return v.trim()!==""})
-      if (paths.length) root.beginOutgoing({kind:"files",device:root.selectedDevice,paths:paths})
+      if (paths.length) root.beginOutgoing({kind:"files",device:picker.destination,paths:paths})
     }
   }
   Process {
     id: folderPicker
+    property var destination: null
     property bool launched: false
     command: ["omarchy-file-select","--title",strings.t("chooser.sendFolder"),"--directory"]
     running: false
     stdout: StdioCollector { id: folderPickerOutput; waitForEnd: true }
     onStarted: folderPicker.launched=true
-    onRunningChanged: if (!running && !folderPicker.launched) root.failWith(strings.t("chooser.notStarted"))
+    onRunningChanged: if (!running && !folderPicker.launched && root.selectedDevice === folderPicker.destination && root.viewState === "target") root.failWith(strings.t("chooser.notStarted"))
     onExited: function(code) {
+      if (!folderPicker.destination || root.selectedDevice !== folderPicker.destination || root.viewState !== "target") return
       if (code > 1) { root.failWith(strings.t("chooser.notOpened")); return }
       if (code !== 0 || !root.selectedDevice) return
       var paths=String(folderPickerOutput.text || "").split("\n").filter(function(v){return v.trim()!==""})
-      if (paths.length) root.beginOutgoing({kind:"files",device:root.selectedDevice,paths:paths})
+      if (paths.length) root.beginOutgoing({kind:"files",device:folderPicker.destination,paths:paths})
     }
   }
   // A cancelled chooser changes nothing. A chosen folder goes to the engine,
@@ -408,30 +412,36 @@ Panel {
   // spreadsheet cells, which also offers a rendering of them, still sends text.
   Process {
     id: clipboardImage
+    property var destination: null
     property bool launched: false
     command: [(root.engine ? root.engine.pluginDir : "") + "/bin/nearby-clipboard-image"]
     running: false
     stdout: StdioCollector { id: clipboardImageOutput; waitForEnd: true }
     onStarted: clipboardImage.launched=true
-    onRunningChanged: if (!running && !clipboardImage.launched) root.failWith(strings.t("clipboard.imageFailed"))
+    onRunningChanged: if (!running && !clipboardImage.launched && root.selectedDevice === clipboardImage.destination && root.viewState === "target") root.failWith(strings.t("clipboard.imageFailed"))
     onExited: function(code) {
+      if (!clipboardImage.destination || root.selectedDevice !== clipboardImage.destination || root.viewState !== "target") return
       var path=String(clipboardImageOutput.text || "").split("\n")[0]
-      if (code===3) { clipboard.launched=false; clipboard.running=true; return }
-      if (code===0 && path!=="" && root.selectedDevice) root.beginOutgoing({kind:"files",device:root.selectedDevice,paths:[path]})
+      if (code===3) { clipboard.destination=clipboardImage.destination; clipboard.launched=false; clipboard.running=true; return }
+      if (code===0 && path!=="" && root.selectedDevice) root.beginOutgoing({kind:"files",device:clipboardImage.destination,paths:[path]})
       else root.failWith(strings.t("clipboard.imageFailed"))
     }
   }
   Process {
     id: clipboard
+    property var destination: null
     property bool launched: false
-    command: ["wl-paste","--no-newline","--type","text"]
+    command: [(root.engine ? root.engine.pluginDir : "") + "/bin/nearby-clipboard-text"]
     running: false
     stdout: StdioCollector { id: clipboardOutput; waitForEnd: true }
     onStarted: clipboard.launched=true
-    onRunningChanged: if (!running && !clipboard.launched) root.failWith(strings.t("clipboard.pasteMissing"))
+    onRunningChanged: if (!running && !clipboard.launched && root.selectedDevice === clipboard.destination && root.viewState === "target") root.failWith(strings.t("clipboard.pasteMissing"))
     onExited: function(code) {
+      if (!clipboard.destination || root.selectedDevice !== clipboard.destination || root.viewState !== "target") return
+      if (code===3) { root.failWith(strings.t("clipboard.pasteMissing")); return }
+      if (code===2) { root.failWith(strings.t("status.textTooLarge")); return }
       var text=String(clipboardOutput.text || "")
-      if (code===0 && text.trim()!=="" && root.selectedDevice) root.beginOutgoing({kind:"text",device:root.selectedDevice,text:text})
+      if (code===0 && text.trim()!=="" && root.selectedDevice) root.beginOutgoing({kind:"text",device:clipboard.destination,text:text})
       else root.failWith(strings.t("clipboard.empty"))
     }
   }

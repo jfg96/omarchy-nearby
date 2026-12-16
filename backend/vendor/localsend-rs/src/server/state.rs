@@ -1,7 +1,7 @@
 use crate::protocol::DeviceInfo;
 use axum::body::Body;
 use futures_util::StreamExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::io::AsyncWriteExt;
@@ -20,11 +20,52 @@ pub struct ServerState {
     pub web_share: Option<crate::server::web_share::WebShareState>,
 }
 
+impl ServerState {
+    /// Both the periodic sweep and the next offer must terminate the old UI session.
+    pub(crate) fn expire_idle_session(&mut self) {
+        if let Some(session) = self.current_session.take_if(|s| s.is_timed_out(300)) {
+            let _ = self
+                .events_tx
+                .send(crate::server::events::ServerEvent::SessionFailed {
+                    session_id: session.id,
+                    message: "Transfer timed out".into(),
+                });
+        }
+    }
+}
+
+#[cfg(test)]
 /// `keep_writing` is checked before each chunk; once it returns false the
 /// upload stops without writing that chunk or consuming the rest of the body.
 pub(crate) async fn write_body_to_file_with_progress<F, K>(
     body: Body,
-    path: &Path,
+    path: &std::path::Path,
+    expected_size: u64,
+    rate_limit_bytes_per_second: Option<u64>,
+    keep_writing: K,
+    progress: F,
+) -> std::io::Result<u64>
+where
+    F: FnMut(u64),
+    K: Fn() -> bool,
+{
+    let file = tokio::fs::File::create_new(path).await?;
+    write_body_to_open_file(
+        body,
+        file,
+        expected_size,
+        rate_limit_bytes_per_second,
+        keep_writing,
+        progress,
+    )
+    .await
+}
+
+/// `keep_writing` is checked before each chunk; once it returns false the
+/// upload stops without writing that chunk or consuming the rest of the body.
+pub(crate) async fn write_body_to_open_file<F, K>(
+    body: Body,
+    mut file: tokio::fs::File,
     expected_size: u64,
     rate_limit_bytes_per_second: Option<u64>,
     keep_writing: K,
@@ -34,11 +75,6 @@ where
     F: FnMut(u64),
     K: Fn() -> bool,
 {
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await?;
     let mut stream = body.into_data_stream();
     let started_at = tokio::time::Instant::now();
     let rate_limit_bytes_per_second = rate_limit_bytes_per_second.filter(|rate| *rate > 0);

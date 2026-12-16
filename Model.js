@@ -10,17 +10,21 @@ var MAX_DEVICES = 256
 // Keep aligned with Omarchy's bar section list.
 var BAR_LAYOUT_SECTIONS = ["left", "centerBegin", "center", "centerEnd", "right", "tray"]
 
-function upsertDevice(devices, device) {
-  if (!device || !device.fingerprint || !device.alias) return devices || []
-  var next = (devices || []).slice()
-  var found = -1
-  for (var i = 0; i < next.length; i++) if (next[i].fingerprint === device.fingerprint) { found = i; break }
-  var row = {
+function deviceRow(device) {
+  if (!device || !device.fingerprint || !device.alias) return null
+  return {
     alias: String(device.alias), version: String(device.version || "2.1"), deviceModel: String(device.deviceModel || ""),
     deviceType: String(device.deviceType || "desktop"), fingerprint: String(device.fingerprint),
     port: Number(device.port || 53317), protocol: String(device.protocol || "https"),
     download: device.download === true, ip: String(device.ip || "")
   }
+}
+
+function upsertDevice(devices, device) {
+  var row = deviceRow(device)
+  if (!row) return devices || []
+  var next = (devices || []).slice()
+  var found = next.findIndex(function(d) { return d.fingerprint === row.fingerprint })
   if (found < 0) next.push(row); else next[found] = row
   next.sort(function(a, b) { return a.alias.localeCompare(b.alias) })
   if (next.length > MAX_DEVICES) next.length = MAX_DEVICES
@@ -28,9 +32,12 @@ function upsertDevice(devices, device) {
 }
 
 function snapshotDevices(snapshot) {
-  var next = []
-  for (var i = 0; i < (snapshot || []).length; i++) next = upsertDevice(next, snapshot[i])
-  return next
+  var rows = new Map()
+  for (var i = 0; i < (snapshot || []).length; i++) {
+    var row = deviceRow(snapshot[i])
+    if (row) rows.set(row.fingerprint, row)
+  }
+  return Array.from(rows.values()).sort(function(a,b) { return a.alias.localeCompare(b.alias) }).slice(0, MAX_DEVICES)
 }
 
 function iconFor(type) {
@@ -129,14 +136,14 @@ function failureText(code, message, strings, fallbackKey) {
   return strings.t(fallbackKey || "status.transferFailed")
 }
 
-// A text message is one offered item under 1 MiB whose preview is the whole
+// A text message is one offered item up to 1 MiB whose preview is the whole
 // message: the rule the receiver itself applies. Its item name is a random one
 // the sender chose, so summaries call it a message instead.
 function incomingMessage(files) {
   if (!files || files.length !== 1) return ""
   var file = files[0] || {}
   var preview = typeof file.preview === "string" ? file.preview : ""
-  return preview !== "" && Number(file.size || 0) < 1024 * 1024 ? preview : ""
+  return preview !== "" && Number(file.size || 0) <= 1024 * 1024 ? preview : ""
 }
 
 function incomingSummary(files, strings) {
@@ -263,13 +270,22 @@ function incomingNotificationCommand(requestId, notifyArgs) {
 // then the host the browser opens, and "https://bank.example@evil.example" or
 // a look-alike Unicode host is never offered. Anything else stays text to copy.
 var MAX_LINK_LENGTH = 2048
-var LINK_PATTERN = /^https?:\/\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::[0-9]{1,5})?(?:[\/?#][\x21-\x7e]*)?$/
+var LINK_PATTERN = /^https?:\/\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::([0-9]{1,5}))?(?:[\/?#][\x21-\x7e]*)?$/
 
 function receivedLink(text) {
   var value = String(text || "").trim()
   if (value === "" || value.length > MAX_LINK_LENGTH) return null
   var match = LINK_PATTERN.exec(value)
-  return match ? {url: value, host: match[1].toLowerCase()} : null
+  if (!match || Number(match[2]) > 65535) return null
+  var host = match[1].toLowerCase()
+  var labels = host.split(".")
+  // Browsers expand short, hexadecimal and octal IPv4 spellings.
+  if (/^(?:[0-9]+|0x[0-9a-f]*)$/.test(labels[labels.length-1])) {
+    if (labels.length !== 4 || !labels.every(function(part) {
+      return /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255
+    })) return null
+  }
+  return {url: value, host: host}
 }
 
 // What "show in folder" points at once a receive is on screen. One file is
@@ -433,10 +449,6 @@ function folderName(path) {
   return name.length > 24 ? name.slice(0, 23) + "…" : name
 }
 
-function helperVersionMatches(pluginVersion, helperVersion) {
-  return String(pluginVersion || "") !== "" && String(pluginVersion) === String(helperVersion || "")
-}
-
 // Nearby's release process only ever produces MAJOR.MINOR.PATCH with an
 // optional prerelease suffix, so that is all this reads. Anything else is
 // null, which callers treat as unknown rather than as equal: a version that
@@ -548,4 +560,4 @@ function helperLogLevel(line) {
   return "warn"
 }
 
-if (typeof module !== "undefined") module.exports = { parseLine, upsertDevice, snapshotDevices, iconFor, formatBytes, failureText, incomingMessage, incomingSummary, notificationText, plainName, notificationDue, progressSamples, progressRate, formatDuration, progressDetail, imagePreviewMode, previewableImage, fileUrl, enqueueIncoming, holdText, MAX_HELD_TEXTS, removeIncoming, currentIncoming, hasIncoming, incomingNotificationCommand, panelNotificationCommand, receivedLink, receivedTopEntry, receivedShowTarget, outgoingCommand, viewAfterOutgoing, parseShellConfig, barEntry, hasStringBarEntry, promoteStringBarEntry, receiverEnabledIn, downloadDirIn, containsHome, folderName, helperVersionMatches, compareVersions, helperSatisfies, manifestVersion, manifestMinHelperVersion, helperLogLevel, MAX_DEVICES }
+if (typeof module !== "undefined") module.exports = { parseLine, upsertDevice, snapshotDevices, iconFor, formatBytes, failureText, incomingMessage, incomingSummary, notificationText, plainName, notificationDue, progressSamples, progressRate, formatDuration, progressDetail, imagePreviewMode, previewableImage, fileUrl, enqueueIncoming, holdText, MAX_HELD_TEXTS, removeIncoming, currentIncoming, hasIncoming, incomingNotificationCommand, panelNotificationCommand, receivedLink, receivedTopEntry, receivedShowTarget, outgoingCommand, viewAfterOutgoing, parseShellConfig, barEntry, hasStringBarEntry, promoteStringBarEntry, receiverEnabledIn, downloadDirIn, containsHome, folderName, compareVersions, helperSatisfies, manifestVersion, manifestMinHelperVersion, helperLogLevel, MAX_DEVICES }

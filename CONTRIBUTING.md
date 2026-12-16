@@ -71,6 +71,7 @@ disable a developer override.
 | [bin/nearby-repair-helper](bin/nearby-repair-helper) | Prefetch-based helper repair |
 | [bin/nearby-copy-file](bin/nearby-copy-file) | Copy one received file to the clipboard |
 | [bin/nearby-preview-image](bin/nearby-preview-image) | Convert a received phone-format picture to a PNG preview |
+| [bin/nearby-clipboard-text](bin/nearby-clipboard-text) | Limit clipboard text before collection in QML |
 | [bin/nearby-clipboard-image](bin/nearby-clipboard-image) | Save the clipboard picture as a file to send |
 | [bin/nearby-show-file](bin/nearby-show-file) | Show what a receive saved in the file manager |
 | [manifest.json](manifest.json) | Plugin metadata and helper compatibility floor |

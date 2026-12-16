@@ -58,6 +58,20 @@ arrive within 30 seconds, and an upload may pause for at most 120 seconds; an
 accept decision and file validation do not count against these limits. Shared state helpers in [Model.js](../Model.js) must
 remain usable by both QML and Node tests.
 
+The helper emits `incoming_accepted` from the receiver event queue. Its
+`sessionId` identifies an accepted upload before progress begins and is null
+for inline text. Only entries created by the session enter the cancellation
+record. Cleanup checks the recorded filesystem identity and walks parents
+without following symlinks. As with other path-based removals, the last
+metadata check and unlink are separate filesystem operations.
+
+The service enters the sending view before dispatch. The outgoing helper
+reports `outgoing_preparing` for the whole offer, then `outgoing_accepted`
+with the first accepted name in sorted order, count and total bytes for
+file uploads. Progress uses this accepted total. Each source is checked
+against its preparation metadata on the descriptor used to stream it.
+Files are streamed live, so callers should avoid editing them during upload.
+
 ## Folder transfer preparation
 
 The helper walks selected trees on the blocking pool, checking cancellation

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Bound the read before Quickshell collects it. Preserve trailing newlines
+# and reject a partial result even when wl-paste was stopped by SIGPIPE.
+set -uo pipefail
+command -v wl-paste >/dev/null || exit 3
+limit=$((1024 * 1024))
+tmp=$(mktemp "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/nearby-text.XXXXXX") || exit 1
+trap 'rm -f -- "$tmp"' EXIT
+wl-paste --no-newline --type text | head -c "$((limit + 1))" >"$tmp"
+status=("${PIPESTATUS[@]}")
+size=$(stat -c %s -- "$tmp") || exit 1
+(( size <= limit )) || exit 2
+(( status[0] == 0 && status[1] == 0 )) || exit 1
+cat -- "$tmp"

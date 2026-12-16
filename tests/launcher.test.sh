@@ -398,6 +398,14 @@ assert_contains "$output" "failed its SHA256 check"
   || report "a tampered aarch64 helper was installed"
 teardown
 
+announce "normal launch signals recovery when download fails"
+setup
+export FAKE_CURL_EXIT=7
+output=$(run_launcher); status=$?
+assert_eq "$status" 1
+assert_contains "$output" '{"event":"startup_failed","code":"helper_unavailable"}'
+teardown
+
 if (( failures )); then
   printf 'launcher tests failed: %s\n' "$failures" >&2
   exit 1

@@ -46,10 +46,10 @@ switch. See
 
 Leave Nearby on, choose its device entry on the sender and send files or text.
 Use **Accept** or **Decline** for the incoming request. **Cancel** stops an
-accepted transfer while it runs and leaves the folder as it was: everything
-that transfer saved is deleted, including files that had already arrived and
-folders it created, while anything that was already there stays. The sender
-still has the originals, so nothing is lost; ask them to send again if needed.
+accepted file transfer even before its first byte arrives. Nearby removes
+unchanged files saved by that session and empty folders it created.
+Pre-existing folders remain. A moved, replaced or modified file can remain on
+disk if Nearby cannot confirm that it is still the original download.
 If the sender cancels or the connection drops, finished files stay.
 
 A text message goes through the same approval: its request shows up to four
@@ -182,10 +182,12 @@ receiver restarts. Missing PINs do not consume an attempt. See
 | Persistent TLS identity | `identity.json` alongside the PIN settings |
 | Received files | The [chosen folder](#folder-for-received-files) if there is one; otherwise `XDG_DOWNLOAD_DIR`, then the setting in `$XDG_CONFIG_HOME/user-dirs.dirs` (default `~/.config/user-dirs.dirs`), then `~/Downloads`. Relative locations are ignored, as are `user-dirs.dirs` files that are not regular, are owned by another user or exceed 16 KiB |
 
-Interrupted receives use `.nearby-*.part` files. Turning Nearby off removes
-them, and at startup Nearby removes only its own partial files older than 24
-hours, which covers a helper that did not exit normally. Treat settings and identity files as
-private; do not include their contents in bug reports.
+Interrupted receives use `.nearby-*.part` files. Each writer removes its own
+temporary file on exit. After a crash, startup cleanup requires an inactive,
+marked partial with a matching UUID name at least 24 hours old. Older
+unmarked files and leftovers on filesystems without locks or extended
+attributes may need manual review. Keep settings and identity files private
+and exclude them from bug reports.
 
 ## Shell commands
 
@@ -205,5 +207,6 @@ These commands address the loaded `oma.nearby` service in the Omarchy shell:
 | `omarchy-shell oma.nearby showResult <id>` | Open the popup if the result of receive `<id>` is still shown, otherwise report `expired`; used by the finished-receive notification |
 
 Popup commands do not toggle the receiver. An `ok` response acknowledges a
-command; it does not prove that startup, repair or a transfer has completed.
-Check the panel or `status` afterward.
+command. Receiver and repair controls can also return `busy` for an operation
+already in progress or `rejected` when the action cannot start. Check the
+panel or `status` afterward to confirm completion.

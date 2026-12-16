@@ -157,10 +157,6 @@ assert.deepEqual(Model.outgoingCommand(pendingText, "out-3", "a+b & # % contrase
 assert.equal(Object.hasOwn(pendingText, "pin"), false)
 assert.equal(Model.viewAfterOutgoing(true, "success"), "incoming")
 assert.equal(Model.viewAfterOutgoing(false, "error"), "error")
-assert.equal(Model.helperVersionMatches("1.0.0", "1.0.0"), true)
-assert.equal(Model.helperVersionMatches("1.0.1-dev", "1.0.0"), false)
-assert.equal(Model.helperVersionMatches("1.0.0", ""), false)
-assert.equal(Model.helperVersionMatches("", ""), false)
 assert.equal(Model.manifestVersion('{"id":"oma.nearby","version":"1.0.2"}', "oma.nearby"), "1.0.2")
 assert.equal(Model.manifestVersion('{"id":"other.plugin","version":"1.0.2"}', "oma.nearby"), "")
 assert.equal(Model.manifestVersion('{"id":"oma.nearby"}', "oma.nearby"), "")
@@ -379,13 +375,14 @@ assert.equal(Model.fileUrl("/tmp/a b/é#?%.png"), "file:///tmp/a%20b/%C3%A9%23%3
 {
   const strings = require("./strings-stub.js")
   const message = [{id: "1", name: "3f2a9c.txt", size: 11, type: "text/plain", preview: "hello there"}]
+  assert.equal(Model.incomingMessage([{size: 1048576, preview: "exact"}]), "exact")
   assert.equal(Model.incomingMessage(message), "hello there")
   assert.equal(Model.incomingSummary(message, strings), "Message")
   for (const files of [
     [{name: "a.txt", size: 11, preview: ""}],
     [{name: "a.txt", size: 11, preview: null}],
     [{name: "a.txt", size: 11}],
-    [{name: "big.txt", size: 1024 * 1024, preview: "too big to be a message"}],
+    [{name: "big.txt", size: 1024 * 1024 + 1, preview: "too big to be a message"}],
     [{name: "a.txt", size: 1, preview: "x"}, {name: "b.txt", size: 1, preview: "y"}],
     [],
     null,
@@ -448,6 +445,7 @@ assert.equal(Model.notificationDue(1000, 6000), true)
   assert.deepEqual(link("https://bank.example/@evil.example"), {url: "https://bank.example/@evil.example", host: "bank.example"},
     "an @ after the host is part of the path, so the shown host is still right")
   for (const refused of [
+    "http://127.1/", "http://0x7f000001/", "http://010.0.0.1/", "https://example.org:99999/",
     "https://bank.example@evil.example",       // credentials make the real host the one after @
     "https://user:pass@example.com/",
     "https://exаmple.com",                     // Cyrillic a: a look-alike host

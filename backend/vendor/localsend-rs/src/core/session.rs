@@ -8,6 +8,8 @@ use std::time::Instant;
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: SessionId,
+    pub(crate) tracked: bool,
+    pub(crate) total_bytes: u64,
     pub files: HashMap<FileId, FileMetadata>,
     pub tokens: HashMap<FileId, Token>,
     pub received: HashSet<FileId>,
@@ -39,6 +41,11 @@ impl Session {
 
         Self {
             id,
+            tracked: false,
+            total_bytes: files
+                .values()
+                .map(|f| f.size)
+                .fold(0_u64, u64::saturating_add),
             files,
             tokens,
             received: HashSet::new(),

@@ -1019,6 +1019,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "lru",
+ "libc",
  "mime_guess",
  "parking_lot",
  "rcgen",
@@ -1178,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "omarchy-nearby-helper"
-version = "1.2.9"
+version = "1.2.10"
 dependencies = [
  "anyhow",
  "libc",

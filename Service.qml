@@ -153,16 +153,14 @@ Item {
   readonly property bool helperUpdateOffered: pluginVersion !== ""
     && (backendVersionMismatch || helperMissing)
   readonly property int maxOutgoingTextBytes: 1024 * 1024
-  // The helper refuses longer command lines; the margin covers the transfer id
-  // and a PIN, which are added to the command later.
-  readonly property int maxOutgoingCommandBytes: 2 * 1024 * 1024 - 1024
+  readonly property int maxOutgoingCommandBytes: 2 * 1024 * 1024
   // One line, and the only place the versions are stated. The hero shows the
   // short status and the panel shows this; saying it in both is what made the
   // popup repeat itself three times over four lines.
   readonly property string helperUpdateDetail: !helperUpdateOffered
     ? ""
     : (helperMissing
-      ? strings.t("helper.missing")
+      ? (backendStartupFailureCode === "helper_unavailable" ? strings.t("helper.unavailableDetail", [strings.t("helper.retry"), "./build.sh"]) : strings.t("helper.missing"))
       : strings.t("helper.versions", [requiredHelperVersion, helperVersion !== "" ? helperVersion : strings.t("helper.versionUnknown")]))
 
   // Discovery follows the popup, and the popup exists once per monitor, so
@@ -170,7 +168,6 @@ Item {
   // open and stops when the last one closes.
   property int openViewCount: 0
   readonly property bool anyViewOpen: openViewCount > 0
-  readonly property bool backendRunning: backend.running
 
   // Views own their cursor and their PIN field; the engine only asks. A single
   // engine driving several popups cannot reach into any one of them.
@@ -236,12 +233,12 @@ Item {
     function open(): string { return root.summonView("summon") }
     function close(): string { return root.summonView("hide") }
     function toggle(): string { return root.summonView("toggle") }
-    function receiverOn(): string { if (!root.receiverEnabled) root.toggleReceiver(); return "ok" }
-    function receiverOff(): string { if (root.receiverEnabled) root.toggleReceiver(); return "ok" }
-    function receiverToggle(): string { root.toggleReceiver(); return "ok" }
+    function receiverOn(): string { return root.shutdownPending ? "busy" : (root.receiverEnabled ? "ok" : root.toggleReceiver()) }
+    function receiverOff(): string { return root.shutdownPending ? "busy" : (root.receiverEnabled ? root.toggleReceiver() : "ok") }
+    function receiverToggle(): string { return root.toggleReceiver() }
     // The same repair the panel button runs, for a shell whose bar is not
     // where the user is looking when the helper stops matching.
-    function retryHelper(): string { if (root.helperUpdating) return "busy"; root.startHelperUpdate(); return "ok" }
+    function retryHelper(): string { return root.startHelperUpdate() }
     // The helper version and the floor it has to clear are reported here
     // because a mismatch otherwise shows up only as a panel that says it is
     // not ready, which is the same thing a port conflict looks like.
@@ -335,29 +332,29 @@ Item {
   // Omarchy's inline writer skips a bare id without an error, and only a legacy
   // host can promote one. Say so instead of letting the setting vanish.
   function canPersistSettings() {
-    if (!Model.hasStringBarEntry(effectiveShellConfig, moduleEntryId)) return true
+    if (!shell) return false
+    if (!Model.hasStringBarEntry(effectiveShellConfig, moduleEntryId)) return typeof shell.updateEntryInline === "function"
     return hasLegacyShellConfig && typeof shell.mutateShellConfig === "function"
   }
   // Said only while the list is shown, so it cannot replace a transfer's view.
   function reportSettingsNotSaved() {
     if (viewState === "nearby") failWith(strings.t("status.settingNotSaved", [JSON.stringify({ id: moduleEntryId })]))
   }
-  function persistReceiverEnabled(enabled) { persistSettings({ receiverEnabled: enabled }) }
+  function persistReceiverEnabled(enabled) { return persistSettings({ receiverEnabled: enabled }) }
   function persistSettings(changes) {
-    if (!shell) return
-    if (!canPersistSettings()) { reportSettingsNotSaved(); return }
+    if (!shell) return false
+    if (!canPersistSettings()) { reportSettingsNotSaved(); return false }
     var settings = Object.assign({}, pluginSettings, changes)
     // A change to undefined removes the setting from the entry.
     for (var key in settings) if (settings[key] === undefined) delete settings[key]
     if (hasLegacyShellConfig
         && Model.hasStringBarEntry(effectiveShellConfig, moduleEntryId)
         && typeof shell.mutateShellConfig === "function") {
-      shell.mutateShellConfig(function(config) {
+      return shell.mutateShellConfig(function(config) {
         Model.promoteStringBarEntry(config, moduleEntryId, settings)
-      })
-      return
+      }) !== false
     }
-    shell.updateEntryInline(moduleEntryId, settings)
+    return typeof shell.updateEntryInline === "function" && shell.updateEntryInline(moduleEntryId, settings) !== false
   }
   // A chooser opened before a transfer must not change settings and restart
   // the helper once that transfer or an approval/security request is active.
@@ -395,15 +392,15 @@ Item {
     reportFailure(strings.t("status.startingReceiver"), "")
   }
   function toggleReceiver() {
-    if (shutdownPending) return
+    if (shutdownPending) return "busy"
     // Off is written after the helper stops: check first, or it would stop
     // with the entry still saying on and be started again.
-    if (!canPersistSettings()) { reportSettingsNotSaved(); return }
+    if (!canPersistSettings()) { reportSettingsNotSaved(); return "rejected" }
     var enable = !receiverEnabled
     backendRestart.stop()
     if (enable) {
       backendRestart.attempts = 0
-      persistReceiverEnabled(true)
+      if (!persistReceiverEnabled(true)) { reportSettingsNotSaved(); return "rejected" }
       errorText = ""
       statusText = strings.t("status.startingReceiver")
     } else {
@@ -412,11 +409,12 @@ Item {
       send({command:"shutdown"})
       receiverShutdownFallback.restart()
     }
+    return "ok"
   }
   function finishReceiverShutdown() {
     receiverShutdownFallback.stop()
     shutdownPending = false
-    persistReceiverEnabled(false)
+    var saved = persistReceiverEnabled(false)
     backendReady = false
     devices = []
     selectedDevice = null
@@ -428,6 +426,10 @@ Item {
     viewState = "nearby"
     statusText = strings.t("status.turnedOff")
     errorText = ""
+    if (shell && !saved && receiverEnabled) {
+      reportSettingsNotSaved()
+      if (!backend.running) backendRestart.restart()
+    }
   }
   function startDiscovery() { discoveryActive = true; errorText = ""; statusText = devices.length ? strings.t("status.ready") : strings.t("status.lookingNearby"); send({command:"discovery_start"}) }
   function forceFullDiscovery() { discoveryActive = true; errorText = ""; statusText = strings.t("status.scanning"); send({command:"discovery_start",force_full:true}) }
@@ -437,7 +439,7 @@ Item {
   // "Ready".
   function noteDiscoveryStatus() { if (viewState === "nearby") statusText=devices.length ? strings.t("status.ready") : strings.t("status.lookingNearby") }
   function stopDiscovery() { discoveryActive = false; send({command:"discovery_stop"}) }
-  function chooseDevice(index) { if (index >= 0 && index < devices.length) { selectedDevice = devices[index]; viewState = "target"; cursorRequested(0) } }
+  function chooseDevice(index) { if (backendReady && index >= 0 && index < devices.length) { selectedDevice = Object.assign({}, devices[index]); viewState = "target"; cursorRequested(0) } }
   function clearTarget() { viewState = "nearby"; selectedDevice = null; cursorRequested(0) }
   function openIncomingPinSettings() { if(!backendReady)return; incomingPinError=""; viewState="incoming_pin_settings"; cursorRequested(0) }
   function beginIncomingPinEdit() { if(incomingPinUpdating||!backendReady)return; incomingPinError=""; viewState="incoming_pin_edit"; incomingPinCleared(); incomingPinFocusRequested() }
@@ -463,19 +465,21 @@ Item {
   // Source updates and helper releases are independent. The repair command asks the
   // launcher to prefetch the immutable helper selected by this checkout.
   function startHelperUpdate() {
-    if (helperUpdating || pluginVersion === "" || helperUpdater.running) return
+    if (helperUpdating || helperUpdater.running) return "busy"
+    if (pluginVersion === "") return "rejected"
     helperUpdateError=""
     helperUpdateStatus=strings.t("helper.contacting")
     helperUpdateInstalled=false
     helperUpdating=true
     helperUpdater.launched=false
     helperUpdater.running=true
+    return "ok"
   }
   function handleUpdaterEvent(event) {
     if (!event || !event.event) return
-    if (event.event === "step") helperUpdateStatus=String(event.message || "")
+    if (event.event === "step") helperUpdateStatus=strings.t(event.code==="preparing" ? "helper.preparing" : "helper.contacting")
     else if (event.event === "done") { helperUpdateStatus=""; helperUpdateError=""; helperUpdateInstalled=true }
-    else if (event.event === "failed") { helperUpdateStatus=""; helperUpdateError=String(event.message || "") }
+    else if (event.event === "failed") { helperUpdateStatus=""; helperUpdateError=strings.t("helper.updateFailed") }
   }
   function finishHelperUpdate(code) {
     helperUpdating=false
@@ -486,6 +490,7 @@ Item {
       return
     }
     helperUpdateError=""
+    if (backend.running && backendReady) return
     helperMissing=false
     helperVersion=""
     backendVersionMismatch=false
@@ -518,19 +523,26 @@ Item {
     transferSequence++
     outgoingTransferId="out-"+Date.now()+"-"+transferSequence
     var command=Model.outgoingCommand(pendingOutgoing,outgoingTransferId,pin)
-    if (!command) { clearPendingOutgoing(); viewState="error"; errorText=strings.t("status.transferFailed"); return }
+    if (!command || utf8ByteLength(JSON.stringify(command)) > maxOutgoingCommandBytes) {
+      var failure = !command ? strings.t("status.transferFailed") : (pendingOutgoing.kind==="text" ? strings.t("status.textTooLarge") : Model.failureText("offer_too_large", "", strings))
+      finishOutgoing("error", failure, false)
+      return
+    }
+    viewState="sending"
+    transferPeer=pendingOutgoing.device.alias || ""
+    transferName=strings.t("helper.preparing")
+    statusText=transferName
+    sentSummary=transferName
+    progress=0
+    resetProgressRate()
     pinCleared()
     pinError=""
     send(command)
   }
   function beginOutgoing(pending) {
-    if(pendingOutgoing||!backend.running)return
+    if(pendingOutgoing||!backend.running||!backendReady||shutdownPending||incoming||activeIncomingSession!==""||viewState==="receiving")return
     if(pending && pending.kind==="text" && utf8ByteLength(pending.text)>maxOutgoingTextBytes) {
       failWith(strings.t("status.textTooLarge"))
-      return
-    }
-    if(utf8ByteLength(JSON.stringify(Model.outgoingCommand(pending, "", null)))>maxOutgoingCommandBytes) {
-      failWith(pending.kind==="text" ? strings.t("status.textTooLarge") : Model.failureText("offer_too_large", "", strings))
       return
     }
     pendingOutgoing=pending
@@ -550,7 +562,7 @@ Item {
     pinFocusRequested()
   }
   function cancelPin() { if(outgoingTransferId!=="")send({command:"cancel_outgoing",transfer_id:outgoingTransferId}); clearPendingOutgoing(); if(incoming){viewState="incoming";cursorRequested(1)}else if(incomingTextPending){incomingTextPending=false;viewState="text";statusText=strings.t("status.textReceived");cursorRequested(0)}else{viewState=selectedDevice?"target":"nearby";cursorRequested(0)} focusRestoreRequested() }
-  function acceptIncoming() { if (!incoming) return; send({command:"accept",request_id:incoming.requestId}); viewState="receiving"; transferPeer=incoming.sender; transferName=Model.incomingSummary(incoming.files, strings); receivedSummary=transferName; progress=0; resetProgressRate() }
+  function acceptIncoming() { if (!incoming || pendingOutgoing || viewState!=="incoming") return; send({command:"accept",request_id:incoming.requestId}); viewState="receiving"; transferPeer=incoming.sender; transferName=Model.incomingSummary(incoming.files, strings); receivedSummary=transferName; progress=0; resetProgressRate() }
   function noteProgress(bytes, total) { rateSamples=Model.progressSamples(rateSamples, Date.now(), bytes); progressDetail=Model.progressDetail(rateSamples, total, strings) }
   function resetProgressRate() { rateSamples=[]; progressDetail="" }
   function declineIncoming() {
@@ -664,6 +676,9 @@ Item {
   function finishTerminal() { if(showQueuedText())return; viewState="nearby"; cursorRequested(0); startDiscovery() }
   function handleBackendExit(code) {
     var restarting=restartPending; restartPending=false
+    devices=[]
+    selectedDevice=null
+    if (viewState==="target") viewState="nearby"
     // A text already received does not depend on the helper: one that was
     // waiting its turn is set aside, to return when the failure is dismissed.
     if (incomingTextPending) incomingTextQueue=Model.holdText(incomingTextQueue,incomingText,incomingTextSender)
@@ -671,6 +686,11 @@ Item {
     if (shutdownPending) { finishReceiverShutdown(); return }
     if (!receiverEnabled) { statusText=strings.t("status.turnedOff"); errorText=""; return }
     if (backendVersionMismatch) return
+    if (!backendAcceptedThisRun && backendStartupFailureCode === "helper_unavailable") {
+      helperMissing=true
+      reportFailure(strings.t("helper.unavailable"), strings.t("helper.unavailableDetail", [strings.t("helper.retry"), "./build.sh"]))
+      return
+    }
     if (!backendAcceptedThisRun) {
       // An early exit alone does not identify its cause. The helper reports a
       // confirmed bind conflict as a structured event before it exits; all
@@ -758,12 +778,16 @@ Item {
       if (notificationNeeded(!incomingTextPending))
         Quickshell.execDetached(["omarchy-notification-send","--app-name","Nearby","--urgency","normal",strings.t("status.textReceived"),strings.t("notify.textBody", [Model.notificationText(event.sender)])])
     }
-    else if (event.event === "incoming_accepted") { incomingQueue=Model.removeIncoming(incomingQueue,event.requestId) }
+    else if (event.event === "incoming_accepted") {
+      if (event.sessionId && viewState==="receiving" && incoming && incoming.requestId===event.requestId)
+        activeIncomingSession=String(event.sessionId)
+      incomingQueue=Model.removeIncoming(incomingQueue,event.requestId)
+    }
     else if (event.event === "incoming_expired") {
       var expiredWasCurrent=incoming&&incoming.requestId===event.requestId
       incomingQueue=Model.removeIncoming(incomingQueue,event.requestId)
       if (expiredWasCurrent&&(viewState==="incoming"||(viewState==="receiving"&&activeIncomingSession===""))) {
-        if (incoming) { statusText=strings.t("status.incomingTransfer"); cursorRequested(1) }
+        if (incoming) { viewState="incoming"; statusText=strings.t("status.incomingTransfer"); cursorRequested(1) }
         else if (incomingTextPending) { incomingTextPending=false; viewState="text"; statusText=strings.t("status.textReceived"); errorText="" }
         else { viewState="error"; errorText=strings.t("status.requestExpired"); statusText=errorText }
       }
@@ -774,7 +798,18 @@ Item {
     else if (event.event === "incoming_cancelled") { if(activeIncomingSession===""){if(viewState!=="receiving")return;activeIncomingSession=String(event.sessionId)} if(activeIncomingSession!==String(event.sessionId))return; finishIncoming("error",strings.t("status.transferCancelled"),false); notifyFinished(viewState==="error", strings.t("status.transferCancelled"), strings.t("transfer.from", [Model.notificationText(transferPeer)]), "") }
     else if (event.event === "incoming_failed") { if(activeIncomingSession===""){if(viewState!=="receiving")return;activeIncomingSession=String(event.sessionId)} if(activeIncomingSession!==String(event.sessionId))return; var receiveFailure=Model.failureText(event.code, event.message, strings); finishIncoming("error",receiveFailure,false); notifyFinished(viewState==="error", strings.t("status.transferFailed"), Model.notificationText(receiveFailure), "") }
     else if (event.event === "incoming_declined") { incomingQueue=Model.removeIncoming(incomingQueue,event.requestId) }
-    else if (event.event === "outgoing_preparing") { if(String(event.transferId)!==outgoingTransferId)return; viewState="sending"; transferName=String(event.name); sentSummary=transferName; transferPeer=String(event.target); progress=0; resetProgressRate(); stopDiscovery() }
+    else if (event.event === "outgoing_preparing" || event.event === "outgoing_accepted") {
+      if(String(event.transferId)!==outgoingTransferId)return
+      viewState="sending"
+      transferName=String(event.name)
+      statusText=strings.t("section.sending")
+      var more=Number(event.count)-1
+      sentSummary=more>0 ? strings.tn("transfer.andMore",more,[transferName,strings.number(more)]) : transferName
+      if (event.target) transferPeer=String(event.target)
+      progress=0
+      resetProgressRate()
+      if (event.event==="outgoing_preparing") stopDiscovery()
+    }
     else if (event.event === "outgoing_progress") { if(String(event.transferId)!==outgoingTransferId)return; viewState="sending"; if(event.name) transferName=String(event.name); progress=event.total>0 ? event.bytes/event.total : 0; noteProgress(event.bytes, event.total) }
     else if (event.event === "outgoing_done") { if(String(event.transferId)!==outgoingTransferId)return; finishOutgoing("success", strings.t("status.sent"), true); notifyFinished(viewState==="success"&&transferWasOutgoing, strings.t("status.sent"), strings.t("notify.sentBody", [Model.notificationText(transferPeer), Model.notificationText(sentSummary)]), "") }
     else if (event.event === "outgoing_cancelled") { if(String(event.transferId)!==outgoingTransferId)return; finishOutgoing("error", strings.t("status.transferCancelled"), false); notifyFinished(viewState==="error", strings.t("status.transferCancelled"), strings.t("transfer.to", [Model.notificationText(transferPeer)]), "") }

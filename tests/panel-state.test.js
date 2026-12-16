@@ -793,12 +793,12 @@ assert.match(source, /Button \{ visible:root\.receivedFile===""; text:strings\.t
   const run = (code, text, selectedDevice = {fingerprint: "phone"}) => {
     const calls = []
     const root = {
-      selectedDevice,
+      selectedDevice, viewState: "target",
       beginOutgoing: pending => calls.push(["beginOutgoing", pending]),
       failWith: message => calls.push(["failWith", message]),
     }
     const clipboard = {launched: true, running: false}
-    vm.runInNewContext(`(function(){${exitBody}})()`, {strings, root, clipboard, clipboardImageOutput: {text}, code})
+    vm.runInNewContext(`(function(){${exitBody}})()`, {strings, root, clipboard, clipboardImage: {destination: selectedDevice || {fingerprint:"old"}}, clipboardImageOutput: {text}, code})
     return {calls, clipboard}
   }
   let result = run(0, "/run/user/1000/omarchy-nearby/clipboard/clipboard-20261028-153012.png\n")
@@ -813,7 +813,7 @@ assert.match(source, /Button \{ visible:root\.receivedFile===""; text:strings\.t
   assert.deepEqual(result.calls, [["failWith", "Could not read the picture on the clipboard"]])
   assert.equal(result.clipboard.running, false)
   result = run(0, "/run/user/1000/omarchy-nearby/clipboard/clipboard.png\n", null)
-  assert.deepEqual(result.calls, [["failWith", "Could not read the picture on the clipboard"]],
+  assert.deepEqual(result.calls, [],
     "a picture saved after the target was cleared is not sent")
 }
 
@@ -1087,5 +1087,21 @@ assert.doesNotMatch(source, /Text \{ visible:root\.receivedFile!==""; width:pare
 }
 assert.match(source, /iconText:"󰖟"; text:root\.receivedLink \? strings\.t\("action\.openLink", \[root\.receivedLink\.host\]\)/,
   "the row names the host the link opens")
+
+// A chooser returning after another monitor changed the selected device
+// must never redirect the original user's selection.
+for (const name of ["picker", "folderPicker", "clipboardImage", "clipboard"]) {
+  const block = source.slice(source.indexOf("id: "+name+"\n"))
+  const body = block.match(/onExited: function\(code\) \{([\s\S]*?)\n    \}/)[1]
+  const calls = []
+  const root = {viewState:"target", selectedDevice:{fingerprint:"new"},
+    beginOutgoing: item => calls.push(item), failWith: message => calls.push(message)}
+  const context = {root,code:0,strings,[name]:{destination:{fingerprint:"old"}},[name+"Output"]:{text:"/tmp/item"}}
+  vm.runInNewContext("(function(){"+body+"})()",context)
+  assert.equal(calls.length,0,name+" ignores a stale result")
+  context[name].destination = root.selectedDevice
+  vm.runInNewContext("(function(){"+body+"})()",context)
+  assert.equal(calls[0].device,root.selectedDevice)
+}
 
 console.log("panel state tests passed")

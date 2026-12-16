@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -426,7 +426,9 @@ fn record_peer(
     }
     let changed = {
         let mut peers = registry.lock().unwrap();
-        peers.retain(|_, peer| peer.last_seen.elapsed() <= PEER_TTL);
+        if expire_peers(&mut peers) {
+            gate.snapshot_pending = true;
+        }
         if !peers.contains_key(&device.fingerprint)
             && peers.len() >= MAX_PEERS
             && let Some(oldest) = peers
@@ -440,6 +442,7 @@ fn record_peer(
                 .map(|(fingerprint, _)| fingerprint.clone())
         {
             peers.remove(&oldest);
+            gate.snapshot_pending = true;
         }
         let changed = peers
             .get(&device.fingerprint)
@@ -465,9 +468,15 @@ fn record_peer(
     PeerUpdate::Published
 }
 
+fn expire_peers(peers: &mut HashMap<String, Peer>) -> bool {
+    let before = peers.len();
+    peers.retain(|_, peer| peer.last_seen.elapsed() <= PEER_TTL);
+    peers.len() != before
+}
+
 fn expire_and_snapshot(registry: &Arc<Mutex<HashMap<String, Peer>>>) -> Vec<Value> {
     let mut peers = registry.lock().unwrap();
-    peers.retain(|_, peer| peer.last_seen.elapsed() <= PEER_TTL);
+    expire_peers(&mut peers);
     peers.values().map(|p| event_device(&p.device)).collect()
 }
 
@@ -598,7 +607,7 @@ async fn multicast_grace_confirmed_round_peer(
 ) -> bool {
     tokio::time::sleep(grace).await;
     let mut peers = registry.lock().unwrap();
-    peers.retain(|_, peer| peer.last_seen.elapsed() <= PEER_TTL);
+    expire_peers(&mut peers);
     peers.values().any(|peer| peer.last_seen >= round_started)
 }
 
@@ -787,11 +796,10 @@ async fn start_active_discovery(
         };
         tokio::select! {
             _ = run => {},
-            _ = &mut stop_rx => { eprintln!("discovery cancelled: +{} ms", started.elapsed().as_millis()); emit(json!({"event":"discovery_stopped"})); return; }
+            _ = &mut stop_rx => { eprintln!("discovery cancelled: +{} ms", started.elapsed().as_millis()); return; }
         }
         let _ = stop_rx.await;
         eprintln!("discovery stopped: +{} ms", started.elapsed().as_millis());
-        emit(json!({"event":"discovery_stopped"}));
     });
     DiscoveryControl {
         stop: stop_tx,
@@ -847,9 +855,40 @@ impl Drop for ScanCancellation {
     }
 }
 
+#[derive(Debug)]
+struct SourceFile {
+    path: PathBuf,
+    stamp: (u64, u64, u64, i64, i64),
+}
+
+impl SourceFile {
+    fn stamp(meta: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    }
+
+    async fn reopen(&self) -> Result<tokio::fs::File> {
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)
+            .await?;
+        let meta = file.metadata().await?;
+        if !meta.is_file() || Self::stamp(&meta) != self.stamp {
+            return Err(anyhow!("Selected file changed before upload"));
+        }
+        Ok(file)
+    }
+}
+
 #[derive(Default)]
 struct OutgoingFiles {
-    sources: HashMap<String, PathBuf>,
+    sources: HashMap<String, SourceFile>,
     metadata: HashMap<FileId, FileMetadata>,
     offer_size: OfferSize,
 }
@@ -889,7 +928,13 @@ impl OutgoingFiles {
         serde_json::to_writer(&mut self.offer_size, &id)?;
         self.offer_size.write_all(b":")?;
         serde_json::to_writer(&mut self.offer_size, &meta)?;
-        self.sources.insert(id.as_str().to_string(), path);
+        self.sources.insert(
+            id.as_str().to_string(),
+            SourceFile {
+                path,
+                stamp: SourceFile::stamp(&file_meta),
+            },
+        );
         self.metadata.insert(id, meta);
         Ok(())
     }
@@ -994,15 +1039,8 @@ async fn send_payload(
     } else {
         LocalSendClient::new(identity.clone())
     };
-    tokio::select! {
-        _ = client.register(&target) => {},
-        _ = &mut cancel_rx => {
-            emit(json!({"event":"outgoing_cancelled","transferId":transfer_id}));
-            return Ok(SendPayloadOutcome::Finished);
-        }
-    }
     let mut metadata = HashMap::new();
-    let mut sources: HashMap<String, PathBuf> = HashMap::new();
+    let mut sources: HashMap<String, SourceFile> = HashMap::new();
     let mut text_source = None;
     if let Some(body) = text {
         if body.trim().is_empty() {
@@ -1049,16 +1087,23 @@ async fn send_payload(
         .ok_or_else(|| anyhow!("Transfer total size overflow"))?;
     let summary = metadata
         .values()
-        .next()
-        .map(|f| f.file_name.clone())
+        .map(|f| f.file_name.as_str())
+        .min()
         .unwrap_or_default();
-    let file_names: HashMap<FileId, String> = metadata
+    let offered: HashMap<_, _> = metadata
         .iter()
-        .map(|(id, f)| (id.clone(), f.file_name.clone()))
+        .map(|(id, f)| (id.clone(), (f.file_name.clone(), f.size)))
         .collect();
     emit(
         json!({"event":"outgoing_preparing","transferId":transfer_id,"name":summary,"count":metadata.len(),"total":total,"target":remote_name(&target.alias, 128)}),
     );
+    tokio::select! {
+        _ = client.register(&target) => {},
+        _ = &mut cancel_rx => {
+            emit(json!({"event":"outgoing_cancelled","transferId":transfer_id}));
+            return Ok(SendPayloadOutcome::Finished);
+        }
+    }
     let prepared_result = tokio::select! {
         result = client.prepare_upload(&target, metadata, pin.as_deref()) => result,
         _ = &mut cancel_rx => { emit(json!({"event":"outgoing_cancelled","transferId":transfer_id})); return Ok(SendPayloadOutcome::Finished); }
@@ -1076,10 +1121,25 @@ async fn send_payload(
     }
     let mut completed = 0u64;
     let mut file_entries: Vec<_> = prepared.files.iter().collect();
-    file_entries.sort_by_key(|(id, _)| file_names.get(id).map(|s| s.as_str()).unwrap_or_default());
+    if file_entries.is_empty() {
+        return Err(anyhow!("No files accepted by receiver"));
+    }
+    let total = file_entries.iter().try_fold(0u64, |sum, (id, _)| {
+        let (_, size) = offered
+            .get(*id)
+            .context("Unknown file in upload response")?;
+        sum.checked_add(*size)
+            .context("Transfer total size overflow")
+    })?;
+    file_entries.sort_by(|(a, _), (b, _)| offered[a].0.cmp(&offered[b].0));
+    if let Some((id, _)) = file_entries.first() {
+        emit(
+            json!({"event":"outgoing_accepted","transferId":transfer_id,"name":offered[*id].0,"count":file_entries.len(),"total":total}),
+        );
+    }
     for (file_id, token) in file_entries {
-        let path = sources.get(file_id.as_str()).cloned();
-        let file_name = file_names.get(file_id).cloned().unwrap_or_default();
+        let path = sources.get(file_id.as_str());
+        let (file_name, size) = &offered[file_id];
         let text_bytes = if path.is_some() {
             None
         } else {
@@ -1090,10 +1150,16 @@ async fn send_payload(
                 .ok_or_else(|| anyhow!("prepared text payload mismatch"))?;
             Some(body.as_bytes().to_vec())
         };
-        let size = if let Some(path) = path.as_ref() {
-            tokio::fs::metadata(path).await?.len()
+        let file = if let Some(source) = path {
+            match source.reopen().await {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    let _ = client.cancel(&target, &prepared.session_id).await;
+                    return Err(error);
+                }
+            }
         } else {
-            text_bytes.as_ref().map_or(0, |bytes| bytes.len() as u64)
+            None
         };
         let base = completed;
         let alias = target.alias.clone();
@@ -1118,14 +1184,15 @@ async fn send_payload(
             );
         }) as ProgressCallback);
         let upload: Pin<Box<dyn Future<Output = localsend_rs::error::Result<()>> + Send + '_>> =
-            if let Some(path) = path.as_ref() {
-                Box::pin(client.upload_file(
+            if let Some(file) = file {
+                Box::pin(client.upload_open_file(
                     &target,
                     &prepared.session_id,
                     file_id,
                     token,
-                    path,
+                    file,
                     progress,
+                    None,
                 ))
             } else {
                 Box::pin(client.upload_bytes(
@@ -1152,7 +1219,16 @@ async fn send_payload(
 }
 
 fn is_nearby_partial_name(name: &str) -> bool {
-    name.starts_with(".nearby-") && name.ends_with(".part")
+    name.strip_prefix(".nearby-")
+        .and_then(|s| s.strip_suffix(".part"))
+        .is_some_and(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                && id.as_bytes()[12] == b'4'
+                && matches!(id.as_bytes()[16], b'8' | b'9' | b'a' | b'b')
+        })
 }
 
 async fn cleanup_stale_partial_files(directory: &Path, minimum_age: Duration) -> Result<usize> {
@@ -1164,10 +1240,42 @@ async fn cleanup_stale_partial_files(directory: &Path, minimum_age: Duration) ->
         if !is_nearby_partial_name(name) || !entry.file_type().await?.is_file() {
             continue;
         }
-        let Ok(modified) = entry.metadata().await?.modified() else {
+
+        use std::os::fd::AsRawFd;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(entry.path())
+        else {
             continue;
         };
-        if modified.elapsed().unwrap_or_default() < minimum_age {
+        if file.try_lock().is_err() {
+            continue;
+        }
+        let mut marker = 0u8;
+        // SAFETY: marker holds one writable byte, the fd is owned by file.
+        let marked = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                c"user.nearby.partial".as_ptr(),
+                (&mut marker as *mut u8).cast(),
+                1,
+            )
+        };
+        let Ok(meta) = file.metadata() else { continue };
+        if marked != 1
+            || marker != b'1'
+            || !meta.is_file()
+            || meta.nlink() != 1
+            || !meta
+                .modified()
+                .and_then(|time| time.elapsed().map_err(io::Error::other))
+                .is_ok_and(|age| age >= minimum_age)
+            || !entry
+                .metadata()
+                .await
+                .is_ok_and(|m| m.ino() == meta.ino() && m.dev() == meta.dev())
+        {
             continue;
         }
         if tokio::fs::remove_file(entry.path()).await.is_ok() {
@@ -1334,12 +1442,20 @@ async fn main() -> Result<()> {
                 ServerEvent::TransferRequest(request) => {
                     let id = request.request_id().to_string();
                     let sender = remote_name(&request.sender().alias, 128);
-                    let mut files: Vec<Value> = request.files().values().map(|f| json!({"id":f.id,"name":remote_name(&f.file_name, 255),"size":f.size,"type":valid_remote_text(&f.file_type,128),"preview":f.preview.as_deref().map(|v|valid_remote_text(v,4096))})).collect();
-                    files.sort_by_key(|f| f["name"].as_str().unwrap_or("").to_owned());
+                    let mut files: Vec<Value> = request.files().values().map(|f| json!({"id":f.id,"name":remote_name(&f.file_name, 255),"size":f.size,"type":valid_remote_text(&f.file_type,128),"preview":f.preview.as_deref().filter(|v|v.len()<=MAX_TEXT_BYTES).map(|v|valid_remote_text(v,4096))})).collect();
+                    files.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
                     let total = offered_bytes(request.files().values().map(|f| f.size));
                     pending_events.lock().unwrap().insert(id.clone(), request);
                     emit(
                         json!({"event":"incoming_request","requestId":id,"sender":sender,"files":files,"total":total}),
+                    );
+                }
+                ServerEvent::TransferAccepted {
+                    request_id,
+                    session_id,
+                } => {
+                    emit(
+                        json!({"event":"incoming_accepted","requestId":request_id,"sessionId":session_id}),
                     );
                 }
                 ServerEvent::TransferRequestExpired { request_id } => {
@@ -1362,10 +1478,16 @@ async fn main() -> Result<()> {
                     file_count,
                     ..
                 } => {
-                    received.note_upload(session_id.as_str(), &file_name);
                     emit(
                         json!({"event":"incoming_progress","sessionId":session_id,"name":remote_name(&file_name, 255),"sender":remote_name(&sender_alias, 128),"bytes":bytes_received,"total":total_bytes,"count":file_count}),
                     );
+                }
+                ServerEvent::ReceivePathCreated {
+                    session_id,
+                    path,
+                    metadata,
+                } => {
+                    received.record(session_id.as_str(), path, &metadata);
                 }
                 ServerEvent::FileReceived {
                     session_id,
@@ -1375,7 +1497,6 @@ async fn main() -> Result<()> {
                     size,
                     ..
                 } => {
-                    received.note_saved(session_id.as_str(), path.clone());
                     emit(
                         json!({"event":"file_received","sessionId":session_id,"path":path,"name":remote_name(&file_name, 255),"sender":remote_name(&sender_alias, 128),"size":size}),
                     );
@@ -1419,7 +1540,14 @@ async fn main() -> Result<()> {
     let mut peer_flush = tokio::time::interval(PEER_FLUSH_INTERVAL);
     loop {
         tokio::select! {
-            _ = expiry.tick() => { let snapshot=expire_and_snapshot(&registry); if discovery.is_some(){emit(json!({"event":"peer_snapshot","devices":snapshot}));} }
+            _ = expiry.tick() => {
+                let mut peers=registry.lock().unwrap();
+                if expire_peers(&mut peers) && discovery.is_some() {
+                    let devices: Vec<_> = peers.values().map(|p|event_device(&p.device)).collect();
+                    drop(peers);
+                    emit(json!({"event":"peer_snapshot","devices":devices}));
+                }
+            }
             _ = peer_flush.tick() => if gate.lock().unwrap().take_pending_snapshot() {
                 emit(json!({"event":"peer_snapshot","devices":expire_and_snapshot(&registry)}));
             },
@@ -1448,8 +1576,11 @@ async fn main() -> Result<()> {
                         if force_full && let Some(control)=discovery.take(){let _=control.stop.send(());}
                         if discovery.is_none() { discovery=Some(start_active_discovery(passive.clone(),identity.clone(),certificate.clone(),registry.clone(),gate.clone(),force_full).await); }
                     },
-                    Command::DiscoveryStop => if let Some(control)=discovery.take(){let _=control.stop.send(());},
-                    Command::Accept { request_id } => { let ok=pending.lock().unwrap().remove(&request_id).is_some_and(|req|req.accept()); emit(if ok {json!({"event":"incoming_accepted","requestId":request_id})} else {json!({"event":"incoming_expired","requestId":request_id})}); },
+                    Command::DiscoveryStop => if let Some(control)=discovery.take(){
+                        let _=control.stop.send(());
+                        emit(json!({"event":"discovery_stopped"}));
+                    },
+                    Command::Accept { request_id } => { let ok=pending.lock().unwrap().remove(&request_id).is_some_and(|req|req.accept_tracked()); if !ok { emit(json!({"event":"incoming_expired","requestId":request_id})); } },
                     Command::Decline { request_id } => { let ok=pending.lock().unwrap().remove(&request_id).is_some_and(|req|req.decline()); emit(if ok {json!({"event":"incoming_declined","requestId":request_id})} else {json!({"event":"incoming_expired","requestId":request_id})}); },
                     Command::SendFiles { transfer_id,device,paths,pin } => {
                         if outgoing.is_some(){emit(json!({"event":"outgoing_failed","transferId":transfer_id,"code":"busy","message":"Another transfer is already active"}));continue;}
@@ -1507,11 +1638,6 @@ async fn main() -> Result<()> {
     }
     passive.stop();
     drop(server);
-    // A receive interrupted by turning Nearby off cannot resume, so its partial
-    // file goes now rather than at a start at least a day later.
-    if let Err(error) = cleanup_stale_partial_files(&canonical_download, Duration::ZERO).await {
-        eprintln!("could not remove partial files: {error:#}");
-    }
     Ok(())
 }
 
@@ -1839,9 +1965,117 @@ mod tests {
         assert!(peers.contains_key("peer-001"));
         assert!(peers.contains_key("peer-new"));
     }
+    #[tokio::test]
+    async fn tracked_receive_reports_only_created_paths_and_can_cancel_before_upload() {
+        let save = folder_test_dir();
+        std::fs::create_dir(save.join("old")).unwrap();
+        let (mut server, mut events) = LocalSendServer::builder()
+            .alias("Receiver")
+            .port(0)
+            .save_dir(&save)
+            .protocol(Protocol::Http)
+            .auto_accept(false)
+            .build()
+            .await
+            .unwrap();
+        let mut target = server.device().clone();
+        target.ip = Some("127.0.0.1".into());
+        let client = LocalSendClient::new(DeviceInfo::new("Sender".into(), 53317, Protocol::Http));
+        for upload in [false, true] {
+            let mut files = HashMap::new();
+            for name in ["old/new/item", "later"] {
+                let id = FileId::new();
+                files.insert(
+                    id.clone(),
+                    FileMetadata {
+                        id,
+                        file_name: name.into(),
+                        size: 1,
+                        file_type: "application/octet-stream".into(),
+                        sha256: None,
+                        preview: None,
+                        metadata: None,
+                    },
+                );
+            }
+            let id = files
+                .values()
+                .find(|f| f.file_name.ends_with("item"))
+                .unwrap()
+                .id
+                .clone();
+            let accept = async {
+                let Some(ServerEvent::TransferRequest(req)) = events.recv().await else {
+                    panic!("missing offer")
+                };
+                let request = req.request_id().to_owned();
+                assert!(req.accept_tracked());
+                let Some(ServerEvent::TransferAccepted {
+                    request_id,
+                    session_id: Some(session),
+                }) = events.recv().await
+                else {
+                    panic!("missing session")
+                };
+                assert_eq!(request_id, request);
+                session
+            };
+            let (response, session) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(client.prepare_upload(&target, files, None), accept)
+            })
+            .await
+            .unwrap();
+            let response = response.unwrap();
+            assert_eq!(response.session_id, session);
+            if upload {
+                client
+                    .upload_bytes(&target, &session, &id, &response.files[&id], vec![1], None)
+                    .await
+                    .unwrap();
+                assert!(save.join("old/new/item").exists());
+            }
+            assert!(server.cancel_session(session.as_str()).await);
+            let mut received = received::ReceivedFiles::new(save.clone());
+            while let Some(event) = events.recv().await {
+                match event {
+                    ServerEvent::ReceivePathCreated {
+                        session_id,
+                        path,
+                        metadata,
+                    } => received.record(session_id.as_str(), path, &metadata),
+                    ServerEvent::SessionCancelled { session_id } => {
+                        assert_eq!(session_id, session);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            received::discard(&save, received.finish(session.as_str()));
+            assert!(save.join("old").is_dir());
+            assert!(!save.join("old/new").exists());
+        }
+        server.stop();
+        std::fs::remove_dir_all(save).unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_reopens_only_the_selected_file() {
+        let dir = folder_test_dir();
+        let path = dir.join("item");
+        std::fs::write(&path, "original").unwrap();
+        let mut files = OutgoingFiles::default();
+        files.add_file(path.clone(), "item".into()).unwrap();
+        let source = files.sources.values().next().unwrap();
+        assert!(source.reopen().await.is_ok());
+        std::fs::rename(&path, dir.join("old")).unwrap();
+        std::fs::write(&path, "replaced").unwrap();
+        assert!(source.reopen().await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn partial_cleanup_pattern_is_strict() {
-        assert!(is_nearby_partial_name(".nearby-session-file.part"));
+        assert!(!is_nearby_partial_name(".nearby-session-file.part"));
         assert!(!is_nearby_partial_name("nearby-session-file.part"));
         assert!(!is_nearby_partial_name(".nearby-session-file.txt"));
         assert!(!is_nearby_partial_name("notes.part"));
@@ -2153,19 +2387,50 @@ mod tests {
             Instant::now().elapsed().as_nanos()
         ));
         tokio::fs::create_dir_all(&directory).await.unwrap();
-        let partial = directory.join(".nearby-session-file.part");
-        let unrelated = directory.join("notes.part");
+        let partial = directory.join(".nearby-4ec15b62b30f4a91b8065da912899a18.part");
+        let unrelated = directory.join(".nearby-notes.part");
         tokio::fs::write(&partial, b"partial").await.unwrap();
         tokio::fs::write(&unrelated, b"keep").await.unwrap();
-
+        let other = directory.join(".nearby-4ec15b62b30f4a91b8065da912899a19.part");
+        tokio::fs::write(&other, b"keep").await.unwrap();
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(&partial).unwrap();
+        // SAFETY: the live fd and constant buffers outlive the syscall.
+        let marked = unsafe {
+            libc::fsetxattr(
+                f.as_raw_fd(),
+                c"user.nearby.partial".as_ptr(),
+                b"1".as_ptr().cast(),
+                1,
+                0,
+            )
+        } == 0;
+        assert_eq!(
+            cleanup_stale_partial_files(&directory, STALE_PARTIAL_AGE)
+                .await
+                .unwrap(),
+            0
+        );
+        f.try_lock().unwrap();
         assert_eq!(
             cleanup_stale_partial_files(&directory, Duration::ZERO)
                 .await
                 .unwrap(),
-            1
+            0
         );
-        assert!(!partial.exists());
+        drop(f);
+        assert_eq!(
+            cleanup_stale_partial_files(&directory, Duration::ZERO)
+                .await
+                .unwrap(),
+            usize::from(marked)
+        );
+        assert_eq!(partial.exists(), !marked);
+        if !marked {
+            std::fs::remove_file(partial).unwrap();
+        }
         assert!(unrelated.exists());
+        std::fs::remove_file(other).unwrap();
         tokio::fs::remove_file(unrelated).await.unwrap();
         tokio::fs::remove_dir(directory).await.unwrap();
     }
