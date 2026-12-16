@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.17-dev
+
+- Preserve replaced files and pre-existing folders on cancellation. Restrict
+  partial cleanup to files owned by Nearby. Requires helper 1.2.10.
+- Keep the selected destination through file and clipboard selection. Detect
+  source replacement before upload. Allow cancellation during preparation and
+  immediately after file acceptance.
+- Keep queued offers, timeouts, repair and discovery status in sync. Calculate
+  progress and summaries from the accepted files and reduce work for large
+  folders and device lists.
+- Accept messages up to and including 1 MiB, bound clipboard reads and PIN
+  retries, and leave ambiguous numeric hosts and invalid ports as plain text.
+- Run the translation checks in both release workflows.
+
 ## 1.2.16
 
 - Log the helper's routine discovery traces, such as timings, interfaces and

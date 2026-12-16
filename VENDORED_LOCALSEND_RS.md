@@ -17,6 +17,24 @@ The entries below have a deliberately narrow meaning: Nearby's Git history
 records these modifications to the vendored tree after its initial import. They
 must not be read as a complete list of differences from current upstream.
 
+## Local changes for Nearby helper 1.2.10
+
+- The opt-in pending request method `accept_tracked` reports acceptance through
+  the event stream before progress or text. File offers include the new session
+  ID. Only tracked sessions report newly created directories and published
+  files with their filesystem metadata. Nearby decides whether to roll back.
+- Upload handlers own a newly created partial through an open descriptor.
+  Linux uses the existing libc dependency directly for the optional
+  `user.nearby.partial` marker. The helper uses this marker and an exclusive
+  lock to distinguish stale partials after a crash. Unmarked files stay.
+- The upload client can stream an already checked descriptor. The receiver
+  moves the complete accepted map or filters by a set, caches its byte total,
+  and shares idle expiration between new offers and the periodic sweep.
+  The inline message limit includes 1 MiB.
+- The CLI and TUI ignore the additional tracking events. The local README and
+  technical guide omit upstream-only files absent from this copy. No upstream
+  version or license change.
+
 ## Upstream provenance
 
 - Upstream project: <https://github.com/CrossCopy/localsend-rs>
