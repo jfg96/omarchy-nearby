@@ -19,7 +19,7 @@ command -v jq >/dev/null 2>&1 \
   || { printf '{"event":"failed","message":"required command not found: jq"}\n'; exit 1; }
 [[ -x $launcher && ! -L $launcher ]] || fail "The Nearby helper launcher is missing or unsafe."
 
-emit --arg m "Preparing the verified Nearby helper…" '{event:"step",message:$m}'
+emit '{event:"step",code:"preparing"}'
 output=$("$launcher" --prefetch 2>&1) || fail "$output"
 [[ $output =~ ^omarchy-nearby-helper[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)$ ]] \
   || fail "The helper launcher returned an unexpected version."

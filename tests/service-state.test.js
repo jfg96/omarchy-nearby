@@ -135,6 +135,7 @@ function helperDerived(state) {
     pluginVersion: state.pluginVersion,
     minHelperVersion: state.minHelperVersion,
     helperMissing: state.helperMissing,
+    backendStartupFailureCode: state.backendStartupFailureCode,
     backendVersionMismatch: state.backendVersionMismatch,
     requiredHelperVersion: requiredHelperVersion(state),
   }
@@ -251,7 +252,7 @@ function engine(initial = {}) {
     incomingPinError: "",
     transferSequence: 0,
     maxOutgoingTextBytes: 1024 * 1024,
-    maxOutgoingCommandBytes: 2 * 1024 * 1024 - 1024,
+    maxOutgoingCommandBytes: 2 * 1024 * 1024,
     ...initial,
   }
   Object.defineProperty(context, "incoming", {get() { return Model.currentIncoming(context.incomingQueue) }})
@@ -487,8 +488,8 @@ for (const [name, setup] of [
   assert.equal(state.helperUpdater.launched, false,
     "a second press while the repair runs must not start another download")
 
-  state.handleUpdaterEvent({event: "step", message: "Downloading helper v1.1.0…"})
-  assert.equal(state.helperUpdateStatus, "Downloading helper v1.1.0…")
+  state.handleUpdaterEvent({event: "step", code: "preparing"})
+  assert.equal(state.helperUpdateStatus, "Preparing…")
 
   state.handleUpdaterEvent({event: "done", version: "1.1.0"})
   state.finishHelperUpdate(0)
@@ -513,7 +514,7 @@ for (const [name, setup] of [
   state.handleUpdaterEvent({event: "failed", message: "Download of the v1.1.0 helper failed"})
   state.finishHelperUpdate(1)
   assert.equal(state.helperUpdating, false)
-  assert.equal(state.helperUpdateError, "Download of the v1.1.0 helper failed")
+  assert.equal(state.helperUpdateError, strings.t("helper.updateFailed"))
   assert.equal(state.backendVersionMismatch, true)
   assert.equal(state.backend.running, false, "a failed update must not try to start the old helper again")
 }
@@ -840,7 +841,7 @@ assert.match(source, /IpcHandler\s*\{[\s\S]*?function showRequest\(requestId: st
   assert.equal(state.sent.at(-1).pin, "123456")
   assert.deepEqual(state.incomingQueue.map(item => item.requestId), ["a", "b"])
   state.handleEvent({event: "incoming_expired", requestId: "a"})
-  assert.equal(state.viewState, "pin")
+  assert.equal(state.viewState, "sending")
   assert.equal(state.pendingOutgoing.text, "original")
   assert.equal(state.incoming.requestId, "b")
 }
@@ -2229,7 +2230,7 @@ for (const busy of [
   sending.handleEvent({event: "outgoing_progress", transferId: id, name: "Trip/b.jpg", bytes: 5, total: 10, target: "Phone"})
   sending.handleEvent({event: "outgoing_done", transferId: id, target: "Phone"})
   assert.deepEqual(notificationCommands(sending), [[
-    "omarchy-notification-send", "--app-name", "Nearby", "--urgency", "normal", "Sent", "To Phone: Trip",
+    "omarchy-notification-send", "--app-name", "Nearby", "--urgency", "normal", "Sent", "To Phone: Trip + 1 more",
   ]], "a finished send names the selection, not the last file, and has nothing to reopen")
 
   const declined = engine(closed)
@@ -2317,6 +2318,84 @@ assert.match(source, /IpcHandler\s*\{[\s\S]*?function showResult\(sessionId: str
     ["debug", "nearby backend", "peer registered: Phone"],
     ["warn", "nearby backend", "HTTP fallback failed: scan aborted"],
   ])
+}
+
+// Preparation owns the view before the first registration or directory walk.
+{
+  const state = engine()
+  state.beginOutgoing({kind:"files", device:state.selectedDevice, paths:["/tmp/item"]})
+  const id = state.outgoingTransferId
+  assert.equal(state.viewState, "sending")
+  state.handleEvent(incoming("later"))
+  state.acceptIncoming()
+  assert.equal(state.viewState, "sending")
+  assert.equal(state.sent.some(command => command.command === "accept"), false)
+  state.cancelOutgoing()
+  assert.deepEqual(state.sent.at(-1), {command:"cancel_outgoing", transfer_id:id})
+  state.handleEvent({event:"outgoing_cancelled", transferId:id})
+  assert.equal(state.viewState, "incoming")
+  state.acceptIncoming()
+  state.handleEvent({event:"incoming_accepted", requestId:"later", sessionId:"session"})
+  state.cancelIncoming()
+  assert.deepEqual(state.sent.at(-1), {command:"cancel_incoming", session_id:"session"})
+}
+{
+  const state = engine()
+  state.handleEvent(incoming("a"))
+  state.acceptIncoming()
+  state.handleEvent(incoming("b"))
+  state.handleEvent({event:"incoming_expired",requestId:"a"})
+  assert.equal(state.viewState,"incoming")
+  assert.equal(state.incoming.requestId,"b")
+}
+{
+  const state = engine()
+  state.beginOutgoing({kind:"text",device:state.selectedDevice,text:'"'.repeat(1047800)})
+  assert.equal(state.sent.length,1)
+  state.handleEvent({event:"outgoing_pin_required",transferId:state.outgoingTransferId})
+  state.retryWithPin("x".repeat(4096))
+  assert.equal(state.sent.length,1)
+  assert.equal(state.pendingOutgoing,null)
+  assert.equal(state.viewState,"error")
+}
+{
+  const state = engine({devices:[{alias:"Old"}]})
+  state.handleBackendExit(1)
+  assert.equal(state.devices.length,0)
+  assert.equal(state.selectedDevice,null)
+  assert.equal(state.viewState,"nearby")
+  state.chooseDevice(0)
+  assert.equal(state.viewState,"nearby")
+}
+{
+  const state = engine({helperVersion:"1.2.10",statusText:"Ready"})
+  assert.equal(state.startHelperUpdate(),"ok")
+  assert.equal(state.startHelperUpdate(),"busy")
+  state.handleUpdaterEvent({event:"done", version:"1.2.10"})
+  state.finishHelperUpdate(0)
+  assert.equal(state.helperVersion,"1.2.10")
+  assert.equal(state.statusText,"Ready")
+  assert.equal(engine({shutdownPending:true}).toggleReceiver(),"busy")
+  assert.equal(engine({shell:null}).toggleReceiver(),"rejected")
+  assert.equal(engine({receiverEnabled:false,shell:{updateEntryInline:()=>false}}).toggleReceiver(),"rejected")
+}
+{
+  const state = engine({backendAcceptedThisRun:false})
+  state.handleEvent({event:"startup_failed",code:"helper_unavailable"})
+  state.handleBackendExit(1)
+  assert.equal(state.helperUpdateOffered,true)
+  assert.match(state.helperUpdateDetail,/Retry helper/)
+  assert.equal(state.backendRestart.attempts,0)
+}
+{
+  const state = engine()
+  state.beginOutgoing({kind:"files",device:state.selectedDevice,paths:["a","b","c"]})
+  const transferId = state.outgoingTransferId
+  state.handleEvent({event:"outgoing_preparing",transferId,name:"a",target:"Phone",count:3})
+  assert.equal(state.sentSummary,"a + 2 more")
+  state.handleEvent({event:"outgoing_accepted",transferId,name:"b",count:2})
+  assert.equal(state.sentSummary,"b + 1 more")
+  assert.equal(state.transferPeer,"Phone")
 }
 
 console.log("service state tests passed")

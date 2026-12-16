@@ -64,7 +64,7 @@ announce "success prefetches through the launcher and reports parseable NDJSON"
 setup
 output=$(run_repair); status=$?
 assert_eq "$status" "0"
-assert_contains "$output" '"event":"step"'
+assert_contains "$output" '"event":"step","code":"preparing"'
 assert_contains "$output" '{"event":"done","version":"1.2.0"}'
 while IFS= read -r line; do
   [[ -z $line ]] || jq -e . >/dev/null <<<"$line" || report "not JSON: $line"

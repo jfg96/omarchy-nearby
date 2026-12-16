@@ -34,6 +34,9 @@ if ! $prefetch \
 fi
 
 fail() {
+  if ! $prefetch; then
+    printf '%s\n' '{"event":"startup_failed","code":"helper_unavailable"}'
+  fi
   printf 'nearby-helper-launcher: %s\n' "$*" >&2
   exit 1
 }

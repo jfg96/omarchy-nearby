@@ -138,6 +138,22 @@ FAKE_TYPES=image/png FAKE_DATA=x XDG_RUNTIME_DIR="" PATH="$stub_bin:$PATH" "$cli
 assert_eq "$?" "1"
 teardown
 
+announce "clipboard text is bounded before it reaches the shell"
+setup
+read_text() { XDG_RUNTIME_DIR="$sandbox/runtime" PATH="$stub_bin:$PATH" "$tests_dir/../bin/nearby-clipboard-text"; }
+FAKE_DATA=$'hello\n\n' read_text >"$sandbox/out"
+assert_eq "$(stat -c %s "$sandbox/out")" 7
+cat >"$stub_bin/wl-paste" <<'STUB'
+#!/usr/bin/env bash
+head -c "$SIZE" /dev/zero
+STUB
+SIZE=1048576 read_text >"$sandbox/out"; assert_eq "$?" 0
+assert_eq "$(stat -c %s "$sandbox/out")" 1048576
+SIZE=2097152 read_text >"$sandbox/out"; assert_eq "$?" 2
+assert_eq "$(stat -c %s "$sandbox/out")" 0
+assert_eq "$(ls -A "$sandbox/runtime")" ""
+teardown
+
 if (( failures )); then
   printf 'clipboard image tests failed: %s\n' "$failures" >&2
   exit 1
