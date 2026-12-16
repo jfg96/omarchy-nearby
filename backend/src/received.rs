@@ -1,17 +1,35 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// What one receive has put on disk.
-#[derive(Debug, Default, PartialEq)]
-pub struct SessionFiles {
-    files: Vec<PathBuf>,
-    directories: BTreeSet<PathBuf>,
+#[derive(Debug, PartialEq)]
+struct Identity {
+    device: u64,
+    inode: u64,
+    created: Option<std::time::SystemTime>,
+    // Removing children changes a directory's timestamps. Files, on the
+    // other hand, must still be unchanged when the user cancels.
+    change: Option<(i64, i64)>,
 }
 
-/// What each receive in progress has put on disk, so that a cancel from the
-/// user can leave the folder as it was. Receives that end any other way keep
-/// their files.
+impl Identity {
+    fn from(meta: &fs::Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            created: meta.created().ok(),
+            change: meta.is_file().then(|| (meta.ctime(), meta.ctime_nsec())),
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct SessionFiles {
+    files: Vec<(PathBuf, Identity)>,
+    directories: BTreeMap<PathBuf, Identity>,
+}
+
 #[derive(Debug)]
 pub struct ReceivedFiles {
     save_dir: PathBuf,
@@ -26,54 +44,84 @@ impl ReceivedFiles {
         }
     }
 
-    /// The receiver creates a file's folders before its first byte arrives, so
-    /// a file still in progress can leave folders behind too.
-    pub fn note_upload(&mut self, session: &str, remote_name: &str) {
-        if let Some(parent) = self.save_dir.join(remote_name).parent() {
-            let parent = parent.to_path_buf();
-            self.session(session).directories.insert(parent);
+    pub fn record(&mut self, session: &str, path: PathBuf, metadata: &fs::Metadata) {
+        if path == self.save_dir || !path.starts_with(&self.save_dir) {
+            return;
+        }
+        let files = self.sessions.entry(session.to_owned()).or_default();
+        let id = Identity::from(metadata);
+        if metadata.is_file() {
+            files.files.push((path, id));
+        } else if metadata.is_dir() {
+            files.directories.insert(path, id);
         }
     }
 
-    pub fn note_saved(&mut self, session: &str, path: PathBuf) {
-        let parent = path.parent().map(Path::to_path_buf);
-        let files = self.session(session);
-        files.files.push(path);
-        files.directories.extend(parent);
+    #[cfg(test)]
+    fn note_saved(&mut self, session: &str, path: PathBuf) {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        self.record(session, path, &meta);
     }
 
     pub fn finish(&mut self, session: &str) -> SessionFiles {
         self.sessions.remove(session).unwrap_or_default()
     }
-
-    fn session(&mut self, session: &str) -> &mut SessionFiles {
-        self.sessions.entry(session.to_owned()).or_default()
-    }
 }
 
-/// Remove what a cancelled receive saved. Every path is one the receiver
-/// created for this session, as it never replaces an existing file, and
-/// folders go only once they are empty, so nothing else in them is touched.
-pub fn discard(save_dir: &Path, session: SessionFiles) {
-    for file in &session.files {
-        if !file.starts_with(save_dir) {
+// Pin each parent while walking it, without following a substituted symlink.
+// Keep the descriptor live through the unlink, even if a directory is moved.
+fn remove_owned(base: &Path, path: &Path, id: &Identity) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Component;
+    let Ok(relative) = path.strip_prefix(base) else {
+        return Ok(());
+    };
+    let mut parts = relative.components().peekable();
+    let open_dir = |p: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_PATH)
+            .open(p)
+    };
+    let mut parent = open_dir(base)?;
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Ok(());
+        };
+        let entry = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name);
+        if parts.peek().is_some() {
+            parent = open_dir(&entry)?;
             continue;
         }
-        let regular = fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file());
-        if regular && let Err(error) = fs::remove_file(file) {
-            eprintln!("could not remove a cancelled file: {error}");
+        let meta = fs::symlink_metadata(&entry)?;
+        if Identity::from(&meta) != *id {
+            return Ok(());
+        }
+        if meta.is_file() {
+            return fs::remove_file(entry);
+        }
+        if meta.is_dir() {
+            return fs::remove_dir(entry);
         }
     }
-    for directory in &session.directories {
-        let mut current = directory.as_path();
-        while current != save_dir && current.starts_with(save_dir) {
-            if fs::remove_dir(current).is_err() {
-                break;
-            }
-            let Some(parent) = current.parent() else {
-                break;
-            };
-            current = parent;
+    Ok(())
+}
+
+pub fn discard(save_dir: &Path, session: SessionFiles) {
+    // Descendants sort after their parents. Never infer ownership of ancestors.
+    for (path, id) in session
+        .files
+        .into_iter()
+        .chain(session.directories.into_iter().rev())
+    {
+        if let Err(e) = remove_owned(save_dir, &path, &id)
+            && !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            )
+        {
+            eprintln!("could not remove cancelled entry: {e}");
         }
     }
 }
@@ -98,6 +146,32 @@ mod tests {
     }
 
     #[test]
+    fn discard_preserves_replacement() {
+        let save = folder("replacement");
+        let file = save.join("a");
+        write(&file);
+        let mut received = ReceivedFiles::new(save.clone());
+        received.note_saved("s", file.clone());
+        fs::rename(&file, save.join("moved")).unwrap();
+        write(&file);
+        discard(&save, received.finish("s"));
+        assert!(file.exists());
+        fs::remove_dir_all(save).unwrap();
+    }
+
+    #[test]
+    fn discard_preserves_preexisting_directory() {
+        let save = folder("existing");
+        let file = save.join("old/a");
+        write(&file);
+        let mut received = ReceivedFiles::new(save.clone());
+        received.note_saved("s", file.clone());
+        discard(&save, received.finish("s"));
+        assert!(save.join("old").is_dir());
+        fs::remove_dir_all(save).unwrap();
+    }
+
+    #[test]
     fn a_cancelled_receive_leaves_the_folder_as_it_was() {
         let save = folder("whole");
         let mine = save.join("mine.txt");
@@ -106,7 +180,10 @@ mod tests {
         for name in ["photo.jpg", "Trip/day 1/a.jpg", "Trip/day 2/b.jpg"] {
             let path = save.join(name);
             write(&path);
-            received.note_upload("s", name);
+            if name.starts_with("Trip/") {
+                received.note_saved("s", save.join("Trip"));
+                received.note_saved("s", path.parent().unwrap().to_owned());
+            }
             received.note_saved("s", path);
         }
 
@@ -125,7 +202,8 @@ mod tests {
         let save = folder("in-progress");
         fs::create_dir_all(save.join("Trip/day 1")).unwrap();
         let mut received = ReceivedFiles::new(save.clone());
-        received.note_upload("s", "Trip/day 1/a.jpg");
+        received.note_saved("s", save.join("Trip"));
+        received.note_saved("s", save.join("Trip/day 1"));
 
         discard(&save, received.finish("s"));
 

@@ -359,6 +359,31 @@ impl LocalSendClient {
         progress: Option<ProgressCallback>,
         rate_limit_bytes_per_second: Option<u64>,
     ) -> Result<()> {
+        let file = File::open(file_path).await?;
+        self.upload_open_file(
+            target,
+            session_id,
+            file_id,
+            token,
+            file,
+            progress,
+            rate_limit_bytes_per_second,
+        )
+        .await
+    }
+
+    /// Stream the descriptor already validated by the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_open_file(
+        &self,
+        target: &DeviceInfo,
+        session_id: &SessionId,
+        file_id: &FileId,
+        token: &Token,
+        file: File,
+        progress: Option<ProgressCallback>,
+        rate_limit_bytes_per_second: Option<u64>,
+    ) -> Result<()> {
         let ip = target
             .ip
             .as_ref()
@@ -369,7 +394,7 @@ impl LocalSendClient {
         );
 
         // Stream the file instead of loading it all into memory
-        let file = File::open(file_path).await?;
+
         let total_bytes = file.metadata().await?.len();
         let started = std::time::Instant::now();
         let progress = progress.map(std::sync::Arc::new);

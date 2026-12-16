@@ -379,18 +379,7 @@ fn spawn_session_sweep(state: Arc<RwLock<ServerState>>) -> JoinHandle<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
-            let mut s = state.write().await;
-            if let Some(session) = &s.current_session
-                && session.is_timed_out(300)
-            {
-                let session_id = session.id.clone();
-                tracing::info!("Sweeping timed-out session {}", session_id);
-                s.current_session = None;
-                let _ = s.events_tx.send(ServerEvent::SessionFailed {
-                    session_id,
-                    message: "Transfer timed out".into(),
-                });
-            }
+            state.write().await.expire_idle_session();
         }
     })
 }

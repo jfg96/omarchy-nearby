@@ -1568,6 +1568,7 @@ dependencies = [
  "inquire",
  "itertools",
  "lru",
+ "libc",
  "mime_guess",
  "parking_lot",
  "ratatui",

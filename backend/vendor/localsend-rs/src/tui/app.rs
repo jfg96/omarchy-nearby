@@ -383,7 +383,10 @@ impl App {
                 ServerEvent::SessionFailed { message, .. } => {
                     self.status_message = Some((message, MessageLevel::Error))
                 }
-                ServerEvent::TransferRequestExpired { .. } | ServerEvent::PeerRegistered(_) => {}
+                ServerEvent::ReceivePathCreated { .. }
+                | ServerEvent::TransferAccepted { .. }
+                | ServerEvent::TransferRequestExpired { .. }
+                | ServerEvent::PeerRegistered(_) => {}
             }
         }
     }

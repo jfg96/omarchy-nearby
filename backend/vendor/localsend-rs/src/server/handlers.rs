@@ -1,5 +1,5 @@
 use super::events::ServerEvent;
-use super::state::{ServerState, write_body_to_file_with_progress};
+use super::state::{ServerState, write_body_to_open_file};
 use crate::protocol::{DeviceInfo, FileId, PrepareUploadRequest, PrepareUploadResponse, SessionId};
 use axum::{
     Json,
@@ -14,6 +14,81 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
+
+// Only the handler that created this inode may remove it on failure or
+// shutdown. Keep a descriptor alive through publication to prevent inode reuse.
+struct PartialUpload {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+impl PartialUpload {
+    fn create(path: &std::path::Path) -> std::io::Result<(Self, tokio::fs::File)> {
+        let file = std::fs::File::create_new(path)?;
+        let guard = Self {
+            path: path.into(),
+            file,
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // Mark only locked files. An active writer cannot be reclaimed
+            // by another helper starting up against the same directory.
+            if guard.file.try_lock().is_ok() {
+                // SAFETY: the live fd and both byte buffers outlive this call.
+                // Unsupported xattrs merely disable cleanup after a crash.
+                unsafe {
+                    libc::fsetxattr(
+                        guard.file.as_raw_fd(),
+                        c"user.nearby.partial".as_ptr(),
+                        b"1".as_ptr().cast(),
+                        1,
+                        0,
+                    );
+                }
+            }
+        }
+        let writer = tokio::fs::File::from_std(guard.file.try_clone()?);
+        Ok((guard, writer))
+    }
+
+    fn unmark(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor and NUL-terminated constant are live.
+            unsafe {
+                libc::fremovexattr(self.file.as_raw_fd(), c"user.nearby.partial".as_ptr());
+            }
+        }
+    }
+
+    fn matches(&self, meta: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.file
+                .metadata()
+                .is_ok_and(|own| own.dev() == meta.dev() && own.ino() == meta.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            meta.is_file()
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        std::fs::symlink_metadata(&self.path).is_ok_and(|m| self.matches(&m))
+    }
+}
+
+impl Drop for PartialUpload {
+    fn drop(&mut self) {
+        if self.is_current() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// Most files a single prepare-upload request may offer.
 const MAX_OFFERED_FILES: usize = 10_000;
@@ -101,7 +176,9 @@ pub(crate) async fn handle_prepare_upload(
         request.files.values().next().and_then(|file| {
             file.preview
                 .as_ref()
-                .filter(|text| !text.is_empty() && file.size < 1024 * 1024)
+                .filter(|text| {
+                    !text.is_empty() && file.size <= 1024 * 1024 && text.len() <= 1024 * 1024
+                })
                 .cloned()
         })
     } else {
@@ -109,27 +186,21 @@ pub(crate) async fn handle_prepare_upload(
     };
 
     // Short lock: reject a conflicting session, reserve this one with a
-    // placeholder session over the *offered* files (replaced below with the
-    // real session, built from the accepted files only, once the accept
-    // decision is in), and pull out the config needed to make that decision.
+    // lightweight placeholder, and read the config for the accept decision.
+    // Only the accepted files need tokens and byte accounting.
     // Never hold this guard across the `timeout(...).await` below -- that
     // would deadlock every other concurrent request (including the upload
     // that follows acceptance).
     let (events_tx, auto_accept, accept_timeout, reserved_id) = {
         let mut state = state_ref.write().await;
 
-        // Check for existing session timeout (e.g. 5 minutes or session finished)
-        if let Some(session) = &state.current_session {
-            if session.is_timed_out(300) {
-                state.current_session = None;
-            } else {
-                tracing::warn!("Session already exists, rejecting new session");
-                return StatusCode::CONFLICT.into_response();
-            }
+        state.expire_idle_session();
+        if state.current_session.is_some() {
+            tracing::warn!("Session already exists, rejecting new session");
+            return StatusCode::CONFLICT.into_response();
         }
 
-        let placeholder =
-            crate::core::Session::new(request.info.alias.clone(), request.files.clone());
+        let placeholder = crate::core::Session::new(request.info.alias.clone(), HashMap::new());
         let reserved_id = placeholder.id.clone();
         state.current_session = Some(placeholder);
 
@@ -176,16 +247,26 @@ pub(crate) async fn handle_prepare_upload(
         }
     };
 
-    let accepted_ids: Vec<FileId> = match decision {
-        crate::server::events::TransferDecision::Accept => request.files.keys().cloned().collect(),
-        crate::server::events::TransferDecision::AcceptFiles(ids) => ids
-            .into_iter()
-            .filter(|id| request.files.contains_key(id))
-            .collect(),
-        crate::server::events::TransferDecision::Decline => Vec::new(),
+    use super::events::TransferDecision;
+    let mut tracked_request = None;
+    let accepted_files = match decision {
+        TransferDecision::Accept => request.files,
+        TransferDecision::AcceptTracked(id) => {
+            tracked_request = Some(id);
+            request.files
+        }
+        TransferDecision::AcceptFiles(ids) => {
+            let ids: std::collections::HashSet<_> = ids.into_iter().collect();
+            request
+                .files
+                .into_iter()
+                .filter(|(id, _)| ids.contains(id))
+                .collect()
+        }
+        TransferDecision::Decline => HashMap::new(),
     };
 
-    if accepted_ids.is_empty() {
+    if accepted_files.is_empty() {
         let mut state = state_ref.write().await;
         state.current_session = None;
         reservation.resolve();
@@ -196,18 +277,19 @@ pub(crate) async fn handle_prepare_upload(
     // Build the real session from the accepted files only -- this replaces
     // the placeholder reservation above and generates fresh, random,
     // per-file tokens (R6: no longer derivable from session/file ids).
-    let accepted_files: HashMap<FileId, crate::protocol::FileMetadata> = request
-        .files
-        .iter()
-        .filter(|(id, _)| accepted_ids.contains(id))
-        .map(|(id, meta)| (id.clone(), meta.clone()))
-        .collect();
-    let session = crate::core::Session::new(request.info.alias.clone(), accepted_files);
+    let mut session = crate::core::Session::new(request.info.alias.clone(), accepted_files);
+    session.tracked = tracked_request.is_some();
     let session_id = session.id.clone();
     let files_map = session.tokens.clone();
 
     {
         let mut state = state_ref.write().await;
+        if let Some(request_id) = tracked_request {
+            let _ = state.events_tx.send(ServerEvent::TransferAccepted {
+                request_id,
+                session_id: message_text.is_none().then(|| session_id.clone()),
+            });
+        }
         state.current_session = Some(session);
         reservation.resolve();
     }
@@ -457,11 +539,7 @@ pub(crate) async fn handle_upload(
                 meta.sha256.clone(),
                 state.events_tx.clone(),
                 session.received_bytes.clone(),
-                session
-                    .files
-                    .values()
-                    .map(|file| file.size)
-                    .fold(0_u64, u64::saturating_add),
+                session.total_bytes,
                 session.files.len(),
                 state.receive_rate_limit_bytes_per_second,
                 session.active_uploads.clone(),
@@ -502,21 +580,53 @@ pub(crate) async fn handle_upload(
         return StatusCode::CONFLICT.into_response();
     }
 
-    // Release the lock before async I/O operations
-    drop(state);
-
-    // Ensure parent directory exists (async)
-    if let Some(parent) = final_probe.parent()
-        && let Err(e) = tokio::fs::create_dir_all(parent).await
-    {
-        tracing::error!("Failed to create directory {:?}: {}", parent, e);
-        end_upload(&state_ref, &session_id, &params.file_id).await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    // Serialize creation records with cancellation. Existing directories,
+    // including empty ones, never belong to this session.
+    let tracked = state.current_session.as_ref().is_some_and(|s| s.tracked);
+    if let Some(parent) = final_probe.parent() {
+        let mut path = save_dir.clone();
+        for part in parent
+            .strip_prefix(&save_dir)
+            .expect("safe_join uses save_dir")
+            .components()
+        {
+            path.push(part);
+            let created = match tokio::fs::create_dir(&path).await {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(_) => {
+                    drop(state);
+                    end_upload(&state_ref, &session_id, &params.file_id).await;
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            let Some(metadata) = tokio::fs::symlink_metadata(&path)
+                .await
+                .ok()
+                .filter(|m| m.is_dir())
+            else {
+                drop(state);
+                end_upload(&state_ref, &session_id, &params.file_id).await;
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            if tracked && created {
+                let _ = events_tx.send(ServerEvent::ReceivePathCreated {
+                    session_id: session_id.clone(),
+                    path: path.clone(),
+                    metadata,
+                });
+            }
+        }
     }
+    drop(state);
 
     // Remote session and file ids are opaque protocol values, never path
     // components. A random name also keeps each upload's partial file private.
     let temp_path = save_dir.join(format!(".nearby-{}.part", uuid::Uuid::new_v4().simple()));
+    let Ok((partial, file)) = PartialUpload::create(&temp_path) else {
+        end_upload(&state_ref, &session_id, &params.file_id).await;
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     let progress = ReceiveProgressContext {
         session_id: session_id.clone(),
         file_id: params.file_id.clone(),
@@ -536,9 +646,9 @@ pub(crate) async fn handle_upload(
     let callback_file_reported = file_reported.clone();
     let mut previous_file_bytes = 0_u64;
     active_uploads.fetch_add(1, Ordering::Relaxed);
-    let body_result = write_body_to_file_with_progress(
+    let body_result = write_body_to_open_file(
         body,
-        &temp_path,
+        file,
         declared_size,
         receive_rate_limit_bytes_per_second,
         move || session_alive.strong_count() > 0,
@@ -555,7 +665,7 @@ pub(crate) async fn handle_upload(
         Ok(bytes_written) => bytes_written,
         Err(e) => {
             progress.rollback(file_reported.load(Ordering::Relaxed));
-            let _ = tokio::fs::remove_file(&temp_path).await;
+
             tracing::error!("Failed to save file to {:?}: {}", temp_path, e);
             let message = if e.kind() == std::io::ErrorKind::InvalidData {
                 "Received size did not match the request"
@@ -583,7 +693,7 @@ pub(crate) async fn handle_upload(
             declared_size,
             body_len
         );
-        let _ = tokio::fs::remove_file(&temp_path).await;
+
         fail_receive_session(
             &state_ref,
             &session_id,
@@ -607,7 +717,7 @@ pub(crate) async fn handle_upload(
                     expected_sha,
                     actual
                 );
-                let _ = tokio::fs::remove_file(&temp_path).await;
+
                 fail_receive_session(
                     &state_ref,
                     &session_id,
@@ -619,7 +729,7 @@ pub(crate) async fn handle_upload(
             Err(e) => {
                 progress.rollback(body_len);
                 tracing::error!("Failed to hash uploaded file {:?}: {}", temp_path, e);
-                let _ = tokio::fs::remove_file(&temp_path).await;
+
                 fail_receive_session(&state_ref, &session_id, "Could not validate received file")
                     .await;
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -647,13 +757,20 @@ pub(crate) async fn handle_upload(
     // multi-file transfer only closes once every accepted file has arrived,
     // not after the first one (R5).
     if !still_current {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         return StatusCode::CONFLICT.into_response();
     }
+    if !partial.is_current() {
+        state.current_session = None;
+        let _ = state.events_tx.send(ServerEvent::SessionFailed {
+            session_id,
+            message: "Partial file changed".into(),
+        });
+        return StatusCode::CONFLICT.into_response();
+    }
+    partial.unmark();
     let save_path = match crate::core::commit_temp_file(&save_dir, &file_name, &temp_path).await {
         Ok(path) => path,
         Err(e) => {
-            let _ = tokio::fs::remove_file(&temp_path).await;
             let _ = state.events_tx.send(ServerEvent::SessionFailed {
                 session_id: session_id.clone(),
                 message: e.to_string(),
@@ -662,30 +779,27 @@ pub(crate) async fn handle_upload(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    if tracked
+        && let Ok(metadata) = tokio::fs::symlink_metadata(&save_path).await
+        && metadata.is_file()
+        && partial.matches(&metadata)
+    {
+        let _ = state.events_tx.send(ServerEvent::ReceivePathCreated {
+            session_id: session_id.clone(),
+            path: save_path.clone(),
+            metadata,
+        });
+    }
     tracing::info!("Received file: {:?} for session {}", save_path, session_id);
-    let all_done = if still_current {
-        state
-            .current_session
-            .as_mut()
-            .map(|session| session.mark_received(&params.file_id))
-            .unwrap_or(false)
-    } else {
-        tracing::warn!(
-            "Upload for session {} completed after the session was replaced; \
-             file saved to disk but not recorded against the new session",
-            session_id
-        );
-        false
-    };
+    let all_done = state
+        .current_session
+        .as_mut()
+        .is_some_and(|session| session.mark_received(&params.file_id));
 
     // The event queue is unbounded, so terminal/control events are reliable and
     // cannot block the upload path. Progress is throttled before enqueueing.
     // -- a slow or absent event consumer must not stall the transfer.
-    // The bytes genuinely landed on disk, so FileReceived is still accurate
-    // to emit even if the owning session has since changed. Report the
-    // *final* on-disk name -- unique_save_path may have renamed the file on
-    // collision, and a consumer needs to see where the bytes actually went,
-    // not the name originally requested by the sender.
+    // Report the final name after collision resolution.
     let final_file_name = save_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -703,7 +817,7 @@ pub(crate) async fn handle_upload(
             message_text: None,
         });
 
-    if still_current && all_done {
+    if all_done {
         let _ = state
             .events_tx
             .send(crate::server::events::ServerEvent::SessionCompleted { session_id });
@@ -745,4 +859,23 @@ pub(crate) async fn cancel_session(state_ref: &Arc<RwLock<ServerState>>, session
         });
     tracing::info!("Session {} cancelled", session_id);
     true
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::PartialUpload;
+    #[tokio::test]
+    async fn dropping_upload_removes_only_the_original_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial");
+        let upload = PartialUpload::create(&path).unwrap();
+        assert!(path.exists());
+        drop(upload);
+        assert!(!path.exists());
+        let upload = PartialUpload::create(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("moved")).unwrap();
+        std::fs::write(&path, "other").unwrap();
+        drop(upload);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "other");
+    }
 }

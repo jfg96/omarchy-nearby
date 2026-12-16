@@ -46,6 +46,16 @@ pub enum ServerEvent {
         total_bytes: u64,
         file_count: usize,
     },
+    /// Only for tracked receives. Metadata is captured by the publisher.
+    ReceivePathCreated {
+        session_id: SessionId,
+        path: PathBuf,
+        metadata: std::fs::Metadata,
+    },
+    TransferAccepted {
+        request_id: String,
+        session_id: Option<SessionId>,
+    },
     /// One file finished writing to disk.
     FileReceived {
         session_id: SessionId,
@@ -97,6 +107,7 @@ impl PendingWebShareRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransferDecision {
     Accept,
+    AcceptTracked(String),
     AcceptFiles(Vec<FileId>),
     Decline,
 }
@@ -144,6 +155,13 @@ impl PendingRequest {
     /// Accept every offered file. No-op if the sender already timed out.
     pub fn accept(self) -> bool {
         self.responder.send(TransferDecision::Accept).is_ok()
+    }
+
+    /// Request ordered acceptance and path creation events for local rollback.
+    pub fn accept_tracked(self) -> bool {
+        self.responder
+            .send(TransferDecision::AcceptTracked(self.request_id))
+            .is_ok()
     }
 
     /// Accept a subset of the offered files (empty = decline).

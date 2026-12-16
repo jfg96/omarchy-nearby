@@ -178,7 +178,9 @@ pub async fn execute(command: ReceiveCommand) -> anyhow::Result<()> {
                     session_id,
                     message,
                 } => eprintln!("Session {} failed: {}", session_id, message),
-                crate::server::ServerEvent::TransferRequestExpired { .. }
+                crate::server::ServerEvent::ReceivePathCreated { .. }
+                | crate::server::ServerEvent::TransferAccepted { .. }
+                | crate::server::ServerEvent::TransferRequestExpired { .. }
                 | crate::server::ServerEvent::PeerRegistered(_) => {}
             }
         }
