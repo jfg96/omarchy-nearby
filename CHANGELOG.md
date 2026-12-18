@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.17-dev
+## 1.2.17
 
 - Preserve replaced files and pre-existing folders on cancellation. Restrict
   partial cleanup to files owned by Nearby. Requires helper 1.2.10.

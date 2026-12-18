@@ -1382,3 +1382,22 @@ receiver-on layout was checked by eye: Rescan beside the switch, the receive
 folder and PIN rows under their own section, and Done with its icon: **Pass**.
 Helper diagnostics at debug level in the journal, the popup on Omarchy 4.5,
 right-to-left layout and scenario 36 remain **Not run**.
+
+## Helper 1.2.10 and release check — v1.2.17, 2026-12-18
+
+Helper 1.2.10 was tagged at `262d046` after CI run 49681686296 passed
+on both architectures. Helper release run 50200789397 passed, built the
+native executables, checked their versions, attested them and published the
+prerelease. Both downloaded assets matched their published SHA256 files,
+size bounds, ELF architectures and GitHub attestations for the expected
+workflow, source digest and tag. The downloaded x86_64 executable reports
+1.2.10. The independent Verify release workflow checks both versions natively
+before stable advances.
+
+Plugin 1.2.17 includes PR #75. The source checks on that PR passed locally:
+four Node suites (50 catalogues, 178 keys), six Bash suites, Rust formatting,
+check, Clippy, release build, 109 helper tests and 153 vendor tests, with one
+external-peer discovery test ignored. An isolated Quickshell instance loaded
+the panel and service. Loopback tests covered tracked receive cancellation
+and preservation of pre-existing folders, including cancellation before upload.
+Physical-device transfers and live multi-monitor interactions remain **Not run**.
